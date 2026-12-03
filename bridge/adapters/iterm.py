@@ -4,7 +4,7 @@ Delivers input directly to a specific iTerm2 session or TTY without stealing GUI
 """
 
 import subprocess
-from bridge.adapters.base import TerminalAdapter
+from bridge.adapters.base import TerminalAdapter, is_single_line_input
 from bridge.models import Target, DeliveryResult
 from bridge.adapters.terminal import escape_for_applescript, sanitize_tty
 
@@ -30,15 +30,10 @@ class ITermAdapter(TerminalAdapter):
             )
 
         tty = sanitize_tty(target.tty)
+        if not tty:
+            return DeliveryResult(False, target.id, target.name, self.name, error="Invalid terminal session.")
 
-        if action == "interrupt" or text == "\x03":
-            if target.pid:
-                try:
-                    import os, signal
-                    os.kill(target.pid, signal.SIGINT)
-                except Exception:
-                    pass
-
+        if action == "interrupt":
             script = f'''
             tell application "iTerm"
                 set foundSession to missing value
@@ -61,14 +56,11 @@ class ITermAdapter(TerminalAdapter):
                     end tell
                     return "OK"
                 else
-                    tell application "System Events"
-                        keystroke "c" using control down
-                    end tell
-                    return "OK"
+                    return "ERROR: iTerm session not found"
                 end if
             end tell
             '''
-        elif action == "raw_enter" or text == "\n":
+        elif action == "raw_enter":
             script = f'''
             tell application "iTerm"
                 set foundSession to missing value
@@ -96,6 +88,9 @@ class ITermAdapter(TerminalAdapter):
             end tell
             '''
         else:
+            if action in ("paste", "no_enter") and not is_single_line_input(text):
+                return DeliveryResult(False, target.id, target.name, self.name,
+                                      error="Paste-only mode accepts single-line text.")
             escaped_text = escape_for_applescript(text)
             newline_bool = "false" if action in ("paste", "no_enter") else "true"
 
@@ -132,14 +127,14 @@ class ITermAdapter(TerminalAdapter):
 
         try:
             res = subprocess.run(
-                ["osascript", "-e", script],
+                ["/usr/bin/osascript", "-"],
+                input=script,
                 capture_output=True,
                 text=True,
                 timeout=5.0
             )
 
             stdout = res.stdout.strip()
-            stderr = res.stderr.strip()
 
             if res.returncode == 0 and stdout == "OK":
                 return DeliveryResult(
@@ -150,7 +145,7 @@ class ITermAdapter(TerminalAdapter):
                     message=f"Delivered directly to iTerm session {target.name} ({target.tty})"
                 )
             else:
-                err_msg = stderr or stdout or "Unknown error delivering to iTerm session"
+                err_msg = stdout if stdout.startswith("ERROR:") else "iTerm automation failed. Check macOS permissions."
                 return DeliveryResult(
                     success=False,
                     target_id=target.id,
@@ -195,14 +190,16 @@ class ITermAdapter(TerminalAdapter):
                 if foundSession is not missing value then exit repeat
             end repeat
             if foundSession is not missing value then
-                return text of foundSession
+                set outputText to text of foundSession
+                if length of outputText > 100000 then set outputText to text -100000 thru -1 of outputText
+                return outputText
             else
                 return ""
             end if
         end tell
         '''
         try:
-            res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=3.0)
+            res = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, text=True, timeout=3.0)
             if res.returncode == 0 and res.stdout:
                 raw_lines = res.stdout.splitlines()
                 while raw_lines and not raw_lines[-1].strip():

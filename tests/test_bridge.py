@@ -234,9 +234,10 @@ class TestTargetManager(unittest.TestCase):
             self.assertEqual(len(targets), 2)
             t1, t2 = targets[0], targets[1]
 
-            # IDs maintain stable backward-compatible numbering
-            self.assertEqual(t1.id, "agy-bridge")
-            self.assertEqual(t2.id, "agy-bridge-2")
+            self.assertNotEqual(t1.id, t2.id)
+            del mock_procs.return_value[t1.tty]
+            remaining = discovery.get_active_targets(force_refresh=True)
+            self.assertEqual([target.id for target in remaining], [t2.id])
 
             # Names and metadata are disambiguated
             self.assertEqual(t1.name, "Antigravity — bridge #1")
@@ -326,7 +327,7 @@ class TestAdaptersAndEscaping(unittest.TestCase):
             # 2. Raw Enter
             res4 = term_adapter.send(target_term, text="", action="raw_enter")
             self.assertTrue(res4.success)
-            self.assertIn("key code 36", mock_run.call_args[0][0][2])
+            self.assertIn("key code 36", mock_run.call_args.kwargs["input"])
 
             res5 = iterm_adapter.send(target_iterm, text="", action="raw_enter")
             self.assertTrue(res5.success)
@@ -338,33 +339,31 @@ class TestAdaptersAndEscaping(unittest.TestCase):
             target_codex = Target(id="codex", name="Codex", display_name="Codex", agent="codex", agent_name="Codex", application="Terminal", tty="/dev/ttys003")
             res7 = term_adapter.send(target_codex, text="hello codex", action="execute")
             self.assertTrue(res7.success)
-            self.assertIn("key code 36", mock_run.call_args[0][0][2])
+            self.assertIn("key code 36", mock_run.call_args.kwargs["input"])
 
-    def test_legacy_adapter_accessibility_error_and_clipboard_preservation(self):
-        """LegacyPasteAdapter provides actionable error on code 1002 and preserves clipboard."""
-        from bridge.adapters.legacy import LegacyPasteAdapter
+    def test_legacy_adapter_reports_accessibility_error(self):
         adapter = LegacyPasteAdapter()
-        target = Target(id="focused", name="focused", display_name="focused", agent="legacy", agent_name="Legacy", application="Active Window")
-
-        err = subprocess.CalledProcessError(
-            1,
-            ["osascript"],
-            stderr=b"36:68: execution error: System Events got an error: osascript is not allowed to send keystrokes. (1002)"
+        target = Target(id="focused", name="focused", display_name="focused", agent="legacy",
+                        agent_name="Legacy", application="Active Window")
+        failed = subprocess.CompletedProcess(
+            ["osascript"], 1, "", "System Events is not allowed to send keystrokes (1002)"
         )
-        def mock_run_side_effect(cmd, *args, **kwargs):
-            if cmd[0] == "osascript":
-                raise err
-            return MagicMock(returncode=0, stdout=b"prev_clip")
+        with patch("bridge.adapters.legacy.paste_with_clipboard", return_value=failed) as paste:
+            result = adapter.send(target, "sample prompt", action="execute")
+        self.assertFalse(result.success)
+        self.assertIn("Accessibility permission required", result.error)
+        self.assertEqual(paste.call_args.args[0], "sample prompt")
 
-        with patch("subprocess.run", side_effect=mock_run_side_effect) as mock_run:
-            res = adapter.send(target, "my secret prompt", action="execute")
-            self.assertFalse(res.success)
-            self.assertIn("Accessibility permission required", res.error)
-            self.assertIn("System Settings", res.error)
-            self.assertIn("copied to clipboard", res.error)
-            # Ensure pbcopy was called with the prompt text
-            pbcopy_calls = [c for c in mock_run.call_args_list if c[0][0][0] == "pbcopy"]
-            self.assertTrue(any(c[1].get("input") == b"my secret prompt" for c in pbcopy_calls))
+    def test_terminal_paste_selects_and_checks_destination(self):
+        target = Target(id="terminal", name="terminal", display_name="terminal", agent="shell",
+                        agent_name="Zsh", tty="/dev/ttys007")
+        delivered = subprocess.CompletedProcess(["osascript"], 0, "OK", "")
+        with patch("bridge.adapters.terminal.paste_with_clipboard", return_value=delivered) as paste:
+            self.assertTrue(AppleTerminalAdapter().send(target, "sample", action="paste").success)
+        script = paste.call_args.args[1]
+        self.assertLess(script.index("set selected of foundTab"), script.index('keystroke "v"'))
+        self.assertIn('tty of selected tab of front window is not "/dev/ttys007"', script)
+        self.assertIn("if not frontmost", script)
 
 
 class TestPromptRouter(unittest.TestCase):

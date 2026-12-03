@@ -7,12 +7,23 @@ constant-time authentication, and credential redaction.
 import unittest
 import urllib.request
 import urllib.error
+import base64
+import hashlib
+import http.client
 import json
+from pathlib import Path
+import re
+import secrets
+import shutil
+import ssl
+import subprocess
+import tempfile
 import threading
 from bridge.config import Config
 from bridge.server import create_server, MAX_BODY_SIZE
 from bridge.adapters.terminal import escape_for_applescript, sanitize_tty
-from bridge.discovery import redact_sensitive_cmd
+from bridge.discovery import SessionDiscovery, redact_sensitive_cmd
+from bridge.targets import TargetManager
 
 
 class TestSecurityHardening(unittest.TestCase):
@@ -92,6 +103,100 @@ class TestSecurityHardening(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             urllib.request.urlopen(bad_req)
         self.assertEqual(ctx.exception.code, 401)
+
+    def test_protected_errors_are_framed_and_server_state_is_isolated(self):
+        second = Config()
+        second.port = 0
+        second.auth_token = None
+        with create_server(second):
+            connection = http.client.HTTPConnection("127.0.0.1", self.config.port, timeout=3)
+            self.addCleanup(connection.close)
+            for path in ("/targets", "/terminal/tail", "/ping"):
+                connection.request("GET", path)
+                response = connection.getresponse()
+                self.assertEqual(response.status, 401)
+                self.assertEqual(json.loads(response.read())["error"], "Unauthorized")
+            connection.request("GET", "/p2p/poll")
+            response = connection.getresponse()
+            self.assertEqual(response.status, 404)
+            response.read()
+
+    def test_invalid_host_cannot_access_loopback(self):
+        connection = http.client.HTTPConnection("127.0.0.1", self.config.port, timeout=3)
+        self.addCleanup(connection.close)
+        connection.request("GET", "/targets", headers={"Host": "untrusted.example"})
+        response = connection.getresponse()
+        self.assertEqual(response.status, 403)
+        response.read()
+
+    def test_focused_aliases_require_opt_in(self):
+        config = Config()
+        config.enable_legacy_paste = False
+        manager = TargetManager(SessionDiscovery(), config)
+        for alias in ("focused", "active", "legacy"):
+            self.assertIsNone(manager.resolve(alias))
+
+    def test_browser_script_matches_content_security_policy(self):
+        html = (Path(__file__).resolve().parents[1] / "docs" / "index.html").read_text()
+        scripts = re.findall(r"<script>(.*?)</script>", html, re.S)
+        self.assertEqual(len(scripts), 1)
+        digest = base64.b64encode(hashlib.sha256(scripts[0].encode()).digest()).decode()
+        self.assertIn(f"script-src 'sha256-{digest}'", html)
+
+    @unittest.skipUnless(shutil.which("openssl"), "OpenSSL CLI required for test certificate")
+    def test_lan_requires_tls_and_authorization(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory)
+            openssl_config = fixture / "openssl.cnf"
+            openssl_config.write_text(
+                "[req]\ndistinguished_name = dn\nx509_extensions = extensions\n"
+                "[dn]\n[extensions]\nsubjectAltName = IP:127.0.0.1\n"
+            )
+            cert = fixture / "cert.pem"
+            key = fixture / "key.pem"
+            subprocess.run(
+                ["openssl", "req", "-x509", "-nodes", "-days", "1", "-newkey", "rsa:2048",
+                 "-subj", "/CN=localhost", "-config", str(openssl_config),
+                 "-keyout", str(key), "-out", str(cert)],
+                check=True, capture_output=True, timeout=10,
+            )
+            config = Config()
+            config.port = 0
+            config.tls_cert = str(cert)
+            config.tls_key = str(key)
+            config.auth_token = secrets.token_urlsafe(32)
+            with create_server(config, expose_lan=True) as server:
+                self.assertEqual(server.server_address[0], "0.0.0.0")
+                worker = threading.Thread(target=server.serve_forever)
+                worker.start()
+                try:
+                    port = server.server_port
+                    context = ssl.create_default_context(cafile=str(cert))
+                    connection = http.client.HTTPSConnection("127.0.0.1", port, context=context, timeout=3)
+                    try:
+                        connection.request("GET", "/ping")
+                        response = connection.getresponse()
+                        self.assertEqual(response.status, 401)
+                        response.read()
+                        connection.request("GET", "/ping", headers={
+                            "Origin": f"https://127.0.0.1:{port}",
+                            "Authorization": f"Bearer {config.auth_token}",
+                        })
+                        response = connection.getresponse()
+                        self.assertEqual(response.status, 200)
+                        self.assertEqual(json.loads(response.read()), {"status": "ok"})
+                    finally:
+                        connection.close()
+                    plain = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                    try:
+                        with self.assertRaises((OSError, http.client.HTTPException)):
+                            plain.request("GET", "/ping")
+                            plain.getresponse()
+                    finally:
+                        plain.close()
+                finally:
+                    server.shutdown()
+                    worker.join(timeout=3)
 
     def test_tty_sanitization(self):
         """Sanitize TTY strips dangerous characters for AppleScript injection."""

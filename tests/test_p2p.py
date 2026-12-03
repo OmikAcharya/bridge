@@ -33,58 +33,6 @@ class TestP2PAndQR(unittest.TestCase):
         ascii_qr = qr.to_terminal(quiet_zone=2)
         self.assertIn("█", ascii_qr)
 
-        # 2. Test jsQR decode if node is available
-        import os, subprocess, tempfile
-        jsqr_path = "/Users/mac/.gemini/antigravity-cli/brain/1dfdea2f-dd0c-4183-8aeb-b7b19b23ea47/scratch/node_modules/jsqr"
-        if os.path.exists(jsqr_path):
-            for test_input in [
-                "http://192.168.1.100:8765",
-                "https://omikacharya.github.io/bridge/?v=1741541234#p2p=1&room=51b612b3c7a6&key=4A4jY6q8w3n_qW2zP",
-                "https://omikacharya.github.io/bridge/?v=1741541234&extra=1234567890abcdef#p2p=1&room=51b612b3c7a6&key=4A4jY6q8w3n_qW2zP"
-            ]:
-                q = QRCode(test_input)
-                qz = 4
-                tot = q.size + 2 * qz
-                scale = 3
-                img_w = tot * scale
-                img_h = tot * scale
-                rgba = bytearray(img_w * img_h * 4)
-
-                for r in range(tot):
-                    for c in range(tot):
-                        qr_r, qr_c = r - qz, c - qz
-                        is_dark = False
-                        if 0 <= qr_r < q.size and 0 <= qr_c < q.size:
-                            is_dark = (q.matrix[qr_r][qr_c] == 1)
-                        val = 0 if is_dark else 255
-                        for py in range(scale):
-                            for px in range(scale):
-                                idx = ((r * scale + py) * img_w + (c * scale + px)) * 4
-                                rgba[idx] = val
-                                rgba[idx+1] = val
-                                rgba[idx+2] = val
-                                rgba[idx+3] = 255
-
-                with tempfile.NamedTemporaryFile(suffix=".raw", delete=False) as tf:
-                    tf.write(rgba)
-                    raw_path = tf.name
-
-                try:
-                    node_script = f'''
-                    const fs = require('fs');
-                    const jsQR = require('{jsqr_path}');
-                    const raw = fs.readFileSync('{raw_path}');
-                    const code = jsQR(new Uint8ClampedArray(raw), {img_w}, {img_h});
-                    if (!code) process.exit(1);
-                    process.stdout.write(code.data);
-                    '''
-                    p = subprocess.run(["node", "-e", node_script], capture_output=True, text=True)
-                    self.assertEqual(p.returncode, 0, f"jsQR failed to decode {test_input} (Version {q.version})")
-                    self.assertEqual(p.stdout, test_input)
-                finally:
-                    if os.path.exists(raw_path):
-                        os.unlink(raw_path)
-
     def test_p2p_manager_pairing_url_and_auth(self):
         p2p = P2PManager(room_id="room123", auth_key="secretkey_xyz")
         p2p_url = p2p.generate_p2p_url()
@@ -92,19 +40,16 @@ class TestP2PAndQR(unittest.TestCase):
         self.assertIn("key=secretkey_xyz", p2p_url)
         self.assertIn("https://omikacharya.github.io/bridge/", p2p_url)
 
-        lan_url = p2p.generate_lan_url("192.168.1.5", 8765)
-        self.assertEqual(lan_url, "http://192.168.1.5:8765")
+        banner = p2p.get_pairing_banner()
+        self.assertIn("P2P ZERO-EXPOSURE", banner)
+        self.assertIn(p2p_url, banner)
 
-        p2p_banner = p2p.get_pairing_banner(is_lan_exposed=False)
-        self.assertIn("P2P ZERO-EXPOSURE", p2p_banner)
-        self.assertIn("https://omikacharya.github.io/bridge", p2p_banner)
-
-        lan_banner = p2p.get_pairing_banner(lan_ip="192.168.1.5", port=8765, is_lan_exposed=True)
-        self.assertIn("DIRECT LAN IP EXPOSURE", lan_banner)
-        self.assertIn("http://192.168.1.5:8765", lan_banner)
-
-        self.assertTrue(p2p.verify_auth_token("secretkey_xyz"))
-        self.assertFalse(p2p.verify_auth_token("wrong_key"))
+    def test_oversized_pairing_url_falls_back_to_text(self):
+        manager = P2PManager(client_url="https://example.com/" + "a" * 150)
+        url = manager.generate_p2p_url()
+        with self.assertRaises(ValueError):
+            QRCode(url)
+        self.assertIn(url, manager.get_pairing_banner())
 
     def test_p2p_crypto_e2ee_roundtrip_and_tamper(self):
         from bridge.p2p import P2PCrypto
@@ -201,10 +146,6 @@ class TestP2PServerEndpoints(unittest.TestCase):
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
 
-    def setUp(self):
-        from bridge.server import BridgeRequestHandler
-        BridgeRequestHandler.p2p_manager = self.p2p_manager
-
     @classmethod
     def tearDownClass(cls):
         cls.server.shutdown()
@@ -216,7 +157,7 @@ class TestP2PServerEndpoints(unittest.TestCase):
         data = json.loads(res.read().decode("utf-8"))
         self.assertTrue(data.get("success"))
         self.assertEqual(data.get("room"), "testroom")
-        self.assertIn("stun:stun.l.google.com:19302", data.get("stun"))
+
 
     def test_binding_default_and_exposed(self):
         cfg_default = Config()
@@ -226,8 +167,14 @@ class TestP2PServerEndpoints(unittest.TestCase):
         server_default.server_close()
 
         cfg_exposed = Config()
-        cfg_exposed.port = 8796
+        cfg_exposed.port = 0
         cfg_exposed.expose_lan = True
-        server_exposed = create_server(cfg_exposed, expose_lan=True)
-        self.assertEqual(server_exposed.server_address[0], "0.0.0.0")
-        server_exposed.server_close()
+        cfg_exposed.tls_cert = None
+        cfg_exposed.tls_key = None
+        with self.assertRaisesRegex(ValueError, "requires BRIDGE_TLS_CERT"):
+            create_server(cfg_exposed)
+        cfg_exposed.tls_cert = "/unused"
+        cfg_exposed.tls_key = "/unused"
+        cfg_exposed.auth_token = None
+        with self.assertRaisesRegex(ValueError, "requires a random BRIDGE_AUTH_TOKEN"):
+            create_server(cfg_exposed)

@@ -10,7 +10,6 @@ from typing import Dict, Any, Optional
 DEFAULT_PORT = 8765
 CONFIG_PATHS = [
     os.path.expanduser("~/.bridge_config.json"),
-    os.path.join(os.getcwd(), "bridge_config.json"),
 ]
 
 
@@ -21,6 +20,8 @@ class Config:
         self.default_target: str = os.environ.get("BRIDGE_DEFAULT_TARGET", "auto")
         self.enable_legacy_paste: bool = os.environ.get("BRIDGE_ENABLE_LEGACY", "true").lower() in ("true", "1", "yes")
         self.expose_lan: bool = os.environ.get("BRIDGE_EXPOSE_LAN", "false").lower() in ("true", "1", "yes")
+        self.tls_cert = os.environ.get("BRIDGE_TLS_CERT")
+        self.tls_key = os.environ.get("BRIDGE_TLS_KEY")
         self.static_targets: Dict[str, Dict[str, Any]] = {}
         self.load_file_config()
 
@@ -35,10 +36,15 @@ class Config:
                 self.port = int(data.get("port", self.port)) if not os.environ.get("BRIDGE_PORT") else self.port
                 self.auth_token = data.get("auth_token", self.auth_token) if not os.environ.get("BRIDGE_AUTH_TOKEN") else self.auth_token
                 self.default_target = data.get("default_target", self.default_target)
-                self.enable_legacy_paste = bool(data.get("enable_legacy_paste", self.enable_legacy_paste))
-                self.expose_lan = bool(data.get("expose_lan", self.expose_lan)) if not os.environ.get("BRIDGE_EXPOSE_LAN") else self.expose_lan
+                if "BRIDGE_ENABLE_LEGACY" not in os.environ:
+                    self.enable_legacy_paste = data.get("enable_legacy_paste", self.enable_legacy_paste) is True
+                if "BRIDGE_EXPOSE_LAN" not in os.environ:
+                    self.expose_lan = data.get("expose_lan", self.expose_lan) is True
+                self.tls_cert = self.tls_cert or data.get("tls_cert")
+                self.tls_key = self.tls_key or data.get("tls_key")
                 if isinstance(data.get("targets"), dict):
-                    self.static_targets = data["targets"]
+                    self.static_targets = {alias: rules for alias, rules in data["targets"].items()
+                                           if isinstance(rules, dict)}
                 break
             except Exception as e:
                 print(f"[Config] Warning: Failed to read config from {path}: {e}")

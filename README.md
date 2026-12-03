@@ -1,7 +1,7 @@
 # bridge
 
 > **Zero-friction mobile prompt router & terminal monitor for macOS.**  
-> Speak into your phone. Prompts inject directly into your active terminal sessions with **zero window switches**, **zero clipboard alteration**, **zero open network ports**, and **zero external dependencies**.
+> Speak into your phone. Prompts inject directly into your active terminal sessions with a standard-library daemon and no LAN listener in the default relay mode.
 
 ---
 
@@ -15,15 +15,15 @@
 └─────────────────────────────┬─────────────────────────────┘
                               │
                               │ Outbound WSS (TLS)
-                              │ Encrypted Envelope {nonce, ct, mac}
+                              │ Encrypted Envelope {nonce, ct, tag}
                               ▼
 ┌───────────────────────────────────────────────────────────┐
 │              Public Ephemeral Relay (WSS)                 │
-│         broker.emqx.io / broker.hivemq.com                │
+│         Shiftr / HiveMQ / EMQX                │
 │         (Blind packet forwarder · Zero plaintext)         │
 └─────────────────────────────┬─────────────────────────────┘
                               │
-                              │ Outbound TCP (TLS)
+                              │ Outbound WSS (TLS)
                               ▼
 ┌───────────────────────────────────────────────────────────┐
 │                 macOS Host Daemon (Python stdlib)         │
@@ -34,7 +34,7 @@
 │  └── Driver: Background AppleScript / OSA PTY injection   │
 └──────────────┬───────────────────────────────┬────────────┘
                │                               │
-    do script  │ (no window focus)  do script  │ (no clipboard touch)
+   AppleScript │                   AppleScript │
                ▼                               ▼
      ┌───────────────────┐           ┌───────────────────┐
      │   Antigravity     │           │    Claude Code    │
@@ -52,11 +52,11 @@ Modern developers use world-class voice dictation on their phones, but their ter
 
 | Capability | Engineering Reality |
 | :--- | :--- |
-| **Zero Focus Stealing** | Injects keystrokes directly into target `/dev/ttys00X` buffers via background AppleScript/OSA. Window focus and clipboard contents remain completely undisturbed while you code. |
-| **Zero Open Ports (E2EE)** | Daemon binds strictly to `127.0.0.1`. Remote mobile connections route through an outbound end-to-end encrypted relay. 256-bit symmetric keys live exclusively in the client-side URL fragment (`#`), invisible to network hops. |
+| **Targeted Delivery** | Routes through macOS automation. Terminal.app actions that need GUI keystrokes may bring the target tab forward. Clipboard-backed paste temporarily uses the macOS pasteboard. |
+| **Loopback-Only Default (E2EE)** | Daemon binds strictly to `127.0.0.1`. Remote mobile connections route through an outbound end-to-end encrypted relay. Pairing keys are generated from 32 random bytes and carried in the client-side URL fragment. |
 | **Zero Dependencies** | Host runs on 100% Python standard library (`socket`, `struct`, `hmac`, `hashlib`, `secrets`, `threading`). Client runs on vanilla WebCrypto and WebSockets. |
 | **Multi-Session Disambiguation** | Discovers active agents and workspace paths. Sibling sessions in the same directory are automatically tagged and indexed (`bridge · #1`, `bridge · #2`) with idle agents prioritized over running tasks. |
-| **Sub-50ms Terminal Telemetry** | Streamlined ANSI tailing engine provides near-instant verification logs on mobile without polling lag. |
+| **Terminal Output** | The mobile client polls for recent terminal output and strips ANSI control sequences. |
 
 ---
 
@@ -70,13 +70,14 @@ python3 main.py
 ```
 
 ### 2. Pair Mobile Client
-Scan the ANSI QR code rendered in your terminal with your phone camera. The pairing URL contains the ephemeral E2EE symmetric key in the hash fragment:
+Scan the ANSI QR code rendered in your terminal with your phone camera. The URL fragment contains the ephemeral pairing key. Keep the link private because it grants terminal control and access to recent output until Bridge stops. Run Bridge in a dedicated terminal tab, which discovery excludes to keep the pairing link out of remote tails.
 ```text
 https://omikacharya.github.io/bridge/#p2p=1&room=...&key=...
 ```
 
 ### 3. Dictate & Route
-Tap an agent tile or leave selection on **Auto-detect**. Speak your prompt, tap **Send**, and watch commands execute in your target terminal tab instantaneously.
+
+Tap an agent tile or leave selection on **Auto-detect**. Speak your prompt and tap **Send**. Grant macOS Automation permission when requested. Actions that use GUI keystrokes also require Accessibility permission. If a selected session closes or its foreground process changes, select a session again.
 
 ---
 
@@ -86,7 +87,7 @@ Tap an agent tile or leave selection on **Auto-detect**. Speak your prompt, tap 
 # Default: Zero-exposure P2P relay (no inbound open ports)
 python3 main.py
 
-# Direct LAN mode (binds to Wi-Fi interface for trusted local networks)
+# Direct LAN mode (requires a trusted TLS certificate and bearer token)
 python3 main.py --expose-lan
 
 # Custom local listening port
@@ -98,7 +99,6 @@ Optional persistent target aliases and server defaults:
 ```json
 {
   "port": 8765,
-  "auth_token": "optional-bearer-token",
   "enable_legacy_paste": true,
   "targets": {
     "backend": {
@@ -112,29 +112,21 @@ Optional persistent target aliases and server defaults:
 
 ---
 
+### Direct LAN mode
+
+Set `BRIDGE_TLS_CERT` and `BRIDGE_TLS_KEY` to PEM file paths. The certificate must be trusted by your phone and cover the hostname or IP address used to connect. Set `BRIDGE_AUTH_TOKEN` to a random token generated with `python3 -c 'import secrets; print(secrets.token_urlsafe(32))'`. Run `python3 main.py --expose-lan` and open the printed HTTPS pairing link. Set `BRIDGE_LAN_HOST` if you need to advertise a different hostname or address covered by the certificate.
+
+Loopback authentication is optional. If you set a token for loopback, open `http://localhost:8765/#token=<url-encoded-token>` with your configured port.
+
 ## Security Model
 
-- **End-to-End Authenticated Encryption**: Payloads use an authenticated CTR stream cipher with Encrypt-then-MAC (HMAC-SHA256). Intermediate MQTT relay brokers act as blind pipes and cannot decrypt or tamper with payloads.
-- **Zero Key Leakage**: Ephemeral symmetric keys are encoded in the URL hash (`#key=...`), which browsers never transmit over HTTP requests.
-- **Strict IPC Sanitization**: Input strings undergo escaping to prevent AppleScript injection prior to dispatch.
-- **Zero Daemon Attack Surface**: In default P2P mode, no listening sockets are opened to the outside network.
+- **Authenticated encryption**. The daemon and browser require authenticated envelopes. The daemon remembers terminal request IDs for the life of the pairing, up to 8,192 actions. Restart Bridge to rotate the key and pair again.
+- **Trusted client**. A pairing fragment stays out of HTTP requests and is readable by the hosted page. Set `BRIDGE_CLIENT_URL` to an HTTPS client deployment you trust.
+- **Broker selection**. Both peers reconnect to the broker selected for the pairing. Set `BRIDGE_RELAY_INDEX` to `0` (Shiftr), `1` (HiveMQ), or `2` (EMQX) before starting Bridge to change brokers.
+- **macOS delivery**. The **Focused App** tile is enabled by default. Select it to send to the currently active Mac application. Set `enable_legacy_paste` to `false` in your config to disable it. Clipboard-backed actions restore prior contents if Bridge still owns the pasteboard. Paste-only mode accepts single-line text.
 
----
+[Relay architecture and security model](docs/P2P_ARCHITECTURE.md)
 
 ## Test Suite
 
-Run unit and cryptographic interop tests:
-```bash
-python3 -m unittest discover tests -v
-```
-```text
-Ran 48 tests in 7.3s
-OK (skipped=1)
-```
-100% standard library tests covering E2EE roundtrip, process hierarchy inspection, tamper rejection, and target resolution.
-
----
-
-## License
-
-[MIT](LICENSE)
+Run `python3 -m unittest discover -s tests -v`. JavaScript interoperability uses Node.js 22 or later and exercises the crypto and MQTT code shipped with the browser client. Set `BRIDGE_TEST_OFFLINE=1` to skip the public broker test.

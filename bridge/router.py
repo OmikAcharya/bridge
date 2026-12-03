@@ -4,10 +4,12 @@ Routes incoming prompt requests to resolved targets via appropriate terminal ada
 """
 
 import logging
+import threading
 from typing import Optional
 
 from bridge.models import PromptRequest, DeliveryResult, Target
 from bridge.targets import TargetManager
+from bridge.discovery import session_is_current
 from bridge.adapters.factory import AdapterFactory
 
 logger = logging.getLogger("PromptBridge.Router")
@@ -19,15 +21,19 @@ class PromptRouter:
     def __init__(self, target_manager: TargetManager, adapter_factory: AdapterFactory):
         self.target_manager = target_manager
         self.adapter_factory = adapter_factory
+        self._delivery_lock = threading.Lock()
 
     def route(self, request: PromptRequest) -> DeliveryResult:
         """Resolves target and executes prompt delivery."""
-        prompt_snippet = (request.prompt[:40] + "...") if len(request.prompt) > 40 else request.prompt
+        with self._delivery_lock:
+            return self._deliver(request)
+
+    def _deliver(self, request: PromptRequest) -> DeliveryResult:
         logger.info(f"Incoming prompt request (target='{request.target}', action='{request.action}', length={len(request.prompt)})")
 
         target: Optional[Target] = self.target_manager.resolve(request.target)
 
-        if not target:
+        if not target or not session_is_current(target):
             err = f"Target session '{request.target}' could not be resolved. Make sure the terminal session is active."
             logger.warning(f"Resolution failed: {err}")
             return DeliveryResult(

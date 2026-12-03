@@ -100,7 +100,7 @@ class QRCode:
             cap = sum(nb * d for nb, d in block_spec)
             if needed_bytes <= cap:
                 return v
-        return 6
+        raise ValueError("Text exceeds QR byte capacity")
 
     def _set_module(self, r: int, c: int, val: int, is_reserved: bool = True):
         if 0 <= r < self.size and 0 <= c < self.size:
@@ -298,5 +298,5 @@ def print_qr_code(text: str, title: str = "") -> str:
     banner = []
     if title:
         banner.append(f"\n  {title}")
-    banner.append(qr.to_terminal(quiet_zone=2))
+    banner.append(qr.to_terminal(quiet_zone=4))
     return "\n".join(banner)

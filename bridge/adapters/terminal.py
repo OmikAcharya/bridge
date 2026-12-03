@@ -5,14 +5,15 @@ Supports both background direct execution (with Enter) and non-executing paste.
 """
 
 import re
+from bridge.adapters.clipboard import paste_with_clipboard
 import subprocess
-from bridge.adapters.base import TerminalAdapter
+from bridge.adapters.base import TerminalAdapter, is_single_line_input
 from bridge.models import Target, DeliveryResult
 
 
 def sanitize_tty(tty: str) -> str:
     """Sanitizes TTY device path to alphanumeric and safe path characters."""
-    if not tty or not re.match(r'^[a-zA-Z0-9_/.-]+$', tty):
+    if not tty or not re.fullmatch(r'[a-zA-Z0-9_/.-]+', tty):
         return ""
     return tty
 
@@ -48,6 +49,8 @@ class AppleTerminalAdapter(TerminalAdapter):
             )
 
         tty = sanitize_tty(target.tty)
+        if not tty:
+            return DeliveryResult(False, target.id, target.name, self.name, error="Invalid terminal session.")
         win_idx = int(target.win_idx) if target.win_idx and str(target.win_idx).isdigit() else 0
         tab_idx = int(target.tab_idx) if target.tab_idx and str(target.tab_idx).isdigit() else 0
         tab_finder = f'''
@@ -55,7 +58,7 @@ class AppleTerminalAdapter(TerminalAdapter):
         if {win_idx} > 0 and {tab_idx} > 0 then
             try
                 set candTab to tab {tab_idx} of window {win_idx}
-                if "{tty}" is "" or tty of candTab is "{tty}" then
+                if tty of candTab is "{tty}" then
                     set foundTab to candTab
                 end if
             end try
@@ -80,15 +83,8 @@ class AppleTerminalAdapter(TerminalAdapter):
         '''
 
         # Check action mode
-        if action == "interrupt" or text == "\x03":
+        if action == "interrupt":
             action_desc = "Interrupt (Ctrl+C)"
-            if target.pid:
-                try:
-                    import os, signal
-                    os.kill(target.pid, signal.SIGINT)
-                except Exception:
-                    pass
-
             script = f'''
             tell application "Terminal"
                 {tab_finder}
@@ -97,21 +93,20 @@ class AppleTerminalAdapter(TerminalAdapter):
                     set w to first window whose tabs contains foundTab
                     set index of w to 1
                     activate
+                    if tty of selected tab of front window is not "{tty}" then return "ERROR: Terminal tab changed"
                     tell application "System Events"
                         tell process "Terminal"
+                            if not frontmost then return "ERROR: Terminal is no longer focused"
                             keystroke "c" using control down
                         end tell
                     end tell
                     return "OK"
                 else
-                    tell application "System Events"
-                        keystroke "c" using control down
-                    end tell
-                    return "OK"
+                    return "ERROR: Terminal session not found"
                 end if
             end tell
             '''
-        elif action == "raw_enter" or text == "\n":
+        elif action == "raw_enter":
             action_desc = "Return (Enter)"
             script = f'''
             tell application "Terminal"
@@ -121,8 +116,10 @@ class AppleTerminalAdapter(TerminalAdapter):
                     set w to first window whose tabs contains foundTab
                     set index of w to 1
                     activate
+                    if tty of selected tab of front window is not "{tty}" then return "ERROR: Terminal tab changed"
                     tell application "System Events"
                         tell process "Terminal"
+                            if not frontmost then return "ERROR: Terminal is no longer focused"
                             key code 36
                         end tell
                     end tell
@@ -135,30 +132,25 @@ class AppleTerminalAdapter(TerminalAdapter):
         elif action in ("paste", "no_enter"):
             # Non-executing paste: put text on clipboard and paste via Cmd+V without sending Return
             action_desc = "Paste (No Enter)"
-            try:
-                p = subprocess.Popen(["pbcopy"], stdin=subprocess.PIPE)
-                p.communicate(text.encode("utf-8"))
-            except Exception as e:
-                return DeliveryResult(
-                    success=False,
-                    target_id=target.id,
-                    target_name=target.name,
-                    adapter_used=self.name,
-                    error=f"Failed to copy to clipboard: {e}"
-                )
-
+            if not is_single_line_input(text):
+                return DeliveryResult(False, target.id, target.name, self.name,
+                                      error="Paste-only mode accepts single-line text.")
             script = f'''
             tell application "Terminal"
                 {tab_finder}
-                if foundTab is not missing value then
-                    activate
-                    tell application "System Events"
+                if foundTab is missing value then return "ERROR: Terminal tab not found"
+                set selected of foundTab to true
+                set targetWindow to first window whose tabs contains foundTab
+                set index of targetWindow to 1
+                activate
+                if tty of selected tab of front window is not "{tty}" then return "ERROR: Terminal tab changed"
+                tell application "System Events"
+                    tell process "Terminal"
+                        if not frontmost then return "ERROR: Terminal is no longer focused"
                         keystroke "v" using command down
                     end tell
-                    return "OK"
-                else
-                    return "ERROR: Terminal tab not found"
-                end if
+                end tell
+                return "OK"
             end tell
             '''
         else:
@@ -169,16 +161,18 @@ class AppleTerminalAdapter(TerminalAdapter):
             # Interactive CLI agents (Codex, Claude, OpenCode, Aider, Agy) run in raw mode
             # where `do script` populates the buffer but requires a Return keystroke (key code 36)
             # to submit. Standard shell prompts (zsh, bash) execute immediately on `do script`.
-            is_interactive_agent = target.agent in ("codex", "claude", "opencode", "aider", "agy") or target.agent != "shell"
+            is_interactive_agent = target.agent in ("codex", "claude", "opencode", "aider", "agy", "python", "node")
 
-            press_enter_snippet = """
+            press_enter_snippet = f"""
                     delay 0.05
                     set selected of foundTab to true
                     set w to first window whose tabs contains foundTab
                     set index of w to 1
                     activate
+                    if tty of selected tab of front window is not "{tty}" then return "ERROR: Terminal tab changed"
                     tell application "System Events"
                         tell process "Terminal"
+                            if not frontmost then return "ERROR: Terminal is no longer focused"
                             key code 36
                         end tell
                     end tell""" if is_interactive_agent else ""
@@ -196,15 +190,13 @@ class AppleTerminalAdapter(TerminalAdapter):
             '''
 
         try:
-            res = subprocess.run(
-                ["osascript", "-e", script],
-                capture_output=True,
-                text=True,
-                timeout=5.0
-            )
+            if action in ("paste", "no_enter"):
+                res = paste_with_clipboard(text, script)
+            else:
+                res = subprocess.run(["/usr/bin/osascript", "-"], input=script,
+                                     capture_output=True, text=True, timeout=5)
 
             stdout = res.stdout.strip()
-            stderr = res.stderr.strip()
 
             if res.returncode == 0 and stdout == "OK":
                 return DeliveryResult(
@@ -215,7 +207,7 @@ class AppleTerminalAdapter(TerminalAdapter):
                     message=f"Delivered to {target.name} ({target.tty or 'tab'})"
                 )
             else:
-                err_msg = stderr or stdout or "AppleScript failed to deliver prompt."
+                err_msg = stdout if stdout.startswith("ERROR:") else "Terminal automation failed. Check macOS permissions."
                 return DeliveryResult(
                     success=False,
                     target_id=target.id,
@@ -232,18 +224,20 @@ class AppleTerminalAdapter(TerminalAdapter):
                 adapter_used=self.name,
                 error="AppleScript timed out while sending prompt."
             )
-        except Exception as e:
+        except Exception:
             return DeliveryResult(
                 success=False,
                 target_id=target.id,
                 target_name=target.name,
                 adapter_used=self.name,
-                error=f"Unexpected error: {str(e)}"
+                error="Terminal automation failed."
             )
 
     def get_history(self, target: Target, lines: int = 50) -> str:
         """Retrieves recent terminal output history from the target tab."""
         tty = sanitize_tty(target.tty)
+        if not tty:
+            return ""
         win_idx = int(target.win_idx) if target.win_idx and str(target.win_idx).isdigit() else 0
         tab_idx = int(target.tab_idx) if target.tab_idx and str(target.tab_idx).isdigit() else 0
         tab_finder = f'''
@@ -251,7 +245,7 @@ class AppleTerminalAdapter(TerminalAdapter):
         if {win_idx} > 0 and {tab_idx} > 0 then
             try
                 set candTab to tab {tab_idx} of window {win_idx}
-                if "{tty}" is "" or tty of candTab is "{tty}" then
+                if tty of candTab is "{tty}" then
                     set foundTab to candTab
                 end if
             end try
@@ -278,14 +272,16 @@ class AppleTerminalAdapter(TerminalAdapter):
         tell application "Terminal"
             {tab_finder}
             if foundTab is not missing value then
-                return history of foundTab
+                set outputText to history of foundTab
+                if length of outputText > 100000 then set outputText to text -100000 thru -1 of outputText
+                return outputText
             else
                 return ""
             end if
         end tell
         '''
         try:
-            res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=3.0)
+            res = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, text=True, timeout=3.0)
             if res.returncode == 0 and res.stdout:
                 raw_lines = res.stdout.splitlines()
                 while raw_lines and not raw_lines[-1].strip():

@@ -7,18 +7,22 @@ without exposing local ports or IP addresses.
 import os
 import secrets
 import struct
+import base64
 import socket
+from concurrent.futures import ThreadPoolExecutor
 import hmac
 import hashlib
 import threading
 import time
 import json
 import logging
+from urllib.parse import urlencode, urlsplit
 from typing import Dict, Any, Optional, Tuple
 
 from bridge.qrcode import print_qr_code
-from bridge.models import PromptRequest
+from bridge.models import PromptRequest, valid_prompt
 from bridge.compressor import format_raw_tail
+from bridge.discovery import session_is_current
 from bridge.adapters.factory import get_adapter
 
 logger = logging.getLogger("PromptBridge.P2P")
@@ -26,11 +30,15 @@ logger = logging.getLogger("PromptBridge.P2P")
 DEFAULT_HOSTED_CLIENT_URL = os.environ.get("BRIDGE_CLIENT_URL", "https://omikacharya.github.io/bridge")
 DEFAULT_MQTT_BROKERS = [
     ("public.cloud.shiftr.io", 443, True, "/mqtt", "public", "public"),
-    ("broker.hivemq.com", 1883, False, "", None, None),
-    ("broker.emqx.io", 1883, False, "", None, None),
+    ("broker.hivemq.com", 8884, True, "/mqtt", None, None),
+    ("broker.emqx.io", 8084, True, "/mqtt", None, None),
 ]
 DEFAULT_MQTT_BROKER = os.environ.get("BRIDGE_MQTT_BROKER", "public.cloud.shiftr.io")
 DEFAULT_MQTT_PORT = int(os.environ.get("BRIDGE_MQTT_PORT", "443"))
+
+
+MAX_PACKET_SIZE = 256 * 1024
+MAX_PROMPT_REQUESTS = 8192
 
 
 class P2PCrypto:
@@ -62,6 +70,8 @@ class P2PCrypto:
             raise ValueError("Malformed ciphertext envelope")
 
         nonce = bytes.fromhex(envelope["nonce"])
+        if len(nonce) != 16:
+            raise ValueError("Invalid nonce length")
         ciphertext = bytes.fromhex(envelope["ct"])
         tag = envelope["tag"]
 
@@ -98,8 +108,9 @@ class MiniMQTTClient:
         self.client_id = (client_id or f"mac_pb_{secrets.token_hex(4)}").encode("utf-8")
         self.sock: Optional[socket.socket] = None
         self.running = False
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._buf = bytearray()
+        self.last_pong = 0.0
 
     def connect(self) -> bool:
         with self._lock:
@@ -114,18 +125,33 @@ class MiniMQTTClient:
                 import ssl
                 ctx = ssl.create_default_context()
                 self.sock = ctx.wrap_socket(raw_sock, server_hostname=self.host)
+                ws_key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
                 req = (
                     f"GET {self.path} HTTP/1.1\r\n"
                     f"Host: {self.host}\r\n"
                     f"Upgrade: websocket\r\n"
                     f"Connection: Upgrade\r\n"
-                    f"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                    f"Sec-WebSocket-Key: {ws_key}\r\n"
                     f"Sec-WebSocket-Version: 13\r\n"
                     f"Sec-WebSocket-Protocol: mqtt\r\n\r\n"
                 )
                 self.sock.sendall(req.encode())
-                resp = self.sock.recv(1024)
-                if b"101 Switching Protocols" not in resp:
+                header = bytearray()
+                deadline = time.monotonic() + 6
+                while not header.endswith(b"\r\n\r\n") and len(header) < 8192:
+                    part = self._recv_exact(1, deadline)
+                    if not part:
+                        raise ConnectionError("Incomplete WebSocket handshake")
+                    header.extend(part)
+                status, *headers = header.decode("ascii").split("\r\n")
+                fields = dict((key.lower(), value.strip()) for key, _, value in
+                              (line.partition(":") for line in headers if ":" in line))
+                accept = base64.b64encode(hashlib.sha1(
+                    (ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")
+                ).digest()).decode("ascii")
+                if (not header.endswith(b"\r\n\r\n") or status.split()[1:2] != ["101"]
+                        or fields.get("sec-websocket-accept") != accept
+                        or fields.get("sec-websocket-protocol") != "mqtt"):
                     raise ConnectionError(f"WS handshake failed on {self.host}")
             else:
                 self.sock = raw_sock
@@ -156,9 +182,10 @@ class MiniMQTTClient:
 
             self._send_raw(pkt)
             resp = self._recv_raw_packet(timeout=5.0)
-            if not resp or resp[0] != 0x20 or resp[3] != 0x00:
+            if not resp or len(resp) != 4 or resp[0] != 0x20 or resp[3] != 0x00:
                 raise ConnectionError(f"MQTT Connack rejected: {list(resp) if resp else 'None'}")
             self.running = True
+            self.last_pong = time.monotonic()
             return True
 
     def _send_raw(self, pkt: bytes):
@@ -180,16 +207,23 @@ class MiniMQTTClient:
             self.running = False
             raise
 
-    def _recv_exact(self, n: int) -> Optional[bytes]:
+    def _recv_exact(self, n: int, deadline: Optional[float] = None) -> Optional[bytes]:
         buf = bytearray()
         while len(buf) < n:
             try:
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise socket.timeout()
+                    self.sock.settimeout(remaining)
                 chunk = self.sock.recv(n - len(buf))
                 if not chunk:
                     self.running = False
                     return None
                 buf.extend(chunk)
             except (socket.timeout, TimeoutError):
+                if buf:
+                    self.running = False
                 return None
             except Exception:
                 self.running = False
@@ -212,6 +246,13 @@ class MiniMQTTClient:
                 found = True
                 break
         if not found:
+            if idx == 5:
+                self.running = False
+                self._buf.clear()
+            return None
+        if rem_len > MAX_PACKET_SIZE:
+            self.running = False
+            self._buf.clear()
             return None
         total_len = idx + rem_len
         if len(self._buf) >= total_len:
@@ -227,35 +268,42 @@ class MiniMQTTClient:
         if not self.sock:
             return None
 
-        deadline = time.time() + timeout
+        deadline = time.monotonic() + timeout
         try:
-            while self.sock and time.time() < deadline:
-                rem_time = max(0.05, deadline - time.time())
+            while self.sock and time.monotonic() < deadline:
+                rem_time = max(0.05, deadline - time.monotonic())
                 self.sock.settimeout(rem_time)
                 if self.is_ws:
-                    head = self._recv_exact(2)
+                    head = self._recv_exact(2, deadline)
                     if not head:
                         return None
                     opcode = head[0] & 0x0F
                     has_mask = bool(head[1] & 0x80)
                     rem = head[1] & 0x7F
                     if rem == 126:
-                        ext = self._recv_exact(2)
+                        ext = self._recv_exact(2, deadline)
                         if not ext:
+                            self.running = False
                             return None
                         rem = struct.unpack(">H", ext)[0]
                     elif rem == 127:
-                        ext = self._recv_exact(8)
+                        ext = self._recv_exact(8, deadline)
                         if not ext:
+                            self.running = False
                             return None
                         rem = struct.unpack(">Q", ext)[0]
 
-                    mask = self._recv_exact(4) if has_mask else None
+                    if rem > MAX_PACKET_SIZE or (opcode >= 8 and rem > 125):
+                        self.running = False
+                        return None
+                    mask = self._recv_exact(4, deadline) if has_mask else None
                     if has_mask and not mask:
+                        self.running = False
                         return None
 
-                    payload = self._recv_exact(rem)
+                    payload = self._recv_exact(rem, deadline)
                     if payload is None:
+                        self.running = False
                         return None
                     if has_mask and mask:
                         payload = bytes([b ^ mask[i % 4] for i, b in enumerate(payload)])
@@ -264,14 +312,19 @@ class MiniMQTTClient:
                     if opcode == 0x9:
                         mask_p = secrets.token_bytes(4)
                         masked_b = bytes([b ^ mask_p[i % 4] for i, b in enumerate(payload)])
-                        self.sock.sendall(bytes([0x8A, 0x80 | len(payload)]) + mask_p + masked_b)
+                        with self._lock:
+                            self.sock.sendall(bytes([0x8A, 0x80 | len(payload)]) + mask_p + masked_b)
                         continue
                     elif opcode == 0x8:  # Close
                         self.running = False
                         return None
                     elif opcode == 0xA:  # Pong
                         continue
-                    elif opcode in (0x1, 0x2):  # Binary/Text MQTT packet
+                    elif opcode in (0x0, 0x2):  # MQTT bytes, including continuation frames
+                        if len(self._buf) + len(payload) > MAX_PACKET_SIZE + 5:
+                            self.running = False
+                            self._buf.clear()
+                            return None
                         self._buf.extend(payload)
                         pkt = self._extract_packet_from_buf()
                         if pkt:
@@ -303,7 +356,9 @@ class MiniMQTTClient:
             payload = struct.pack(">H", msg_id) + struct.pack(">H", len(top_b)) + top_b + b"\x00"
             pkt = bytearray([0x82, len(payload)]) + payload
             self._send_raw(pkt)
-            self._recv_raw_packet(timeout=5.0)
+            ack = self._recv_raw_packet(timeout=5.0)
+            if ack != b"\x90\x03\x00\x01\x00":
+                raise ConnectionError("Relay subscription rejected")
 
     def publish(self, topic: str, payload_str: str):
         with self._lock:
@@ -336,7 +391,12 @@ class MiniMQTTClient:
 
     def recv_message(self, timeout: float = 1.0) -> Optional[Tuple[str, str]]:
         pkt = self._recv_raw_packet(timeout=timeout)
-        if not pkt or (pkt[0] & 0xF0) != 0x30:
+        if not pkt:
+            return None
+        if pkt == b"\xd0\x00":
+            self.last_pong = time.monotonic()
+            return None
+        if (pkt[0] & 0xF0) != 0x30:
             return None
         qos = (pkt[0] >> 1) & 0x03
         idx = 1
@@ -350,20 +410,27 @@ class MiniMQTTClient:
             if (b & 128) == 0:
                 break
         var_header_start = idx
+        if idx + 2 > len(pkt) or qos == 3:
+            return None
         top_len = struct.unpack(">H", pkt[idx:idx+2])[0]
         idx += 2
+        if not top_len or idx + top_len + (2 if qos else 0) > len(pkt):
+            return None
         topic = pkt[idx:idx+top_len].decode("utf-8", errors="ignore")
         idx += top_len
         if qos > 0 and idx + 2 <= len(pkt):
             pkt_id = struct.unpack(">H", pkt[idx:idx+2])[0]
             idx += 2
             try:
-                self._send_raw(struct.pack(">BBH", 0x40, 2, pkt_id))
+                with self._lock:
+                    self._send_raw(struct.pack(">BBH", 0x40, 2, pkt_id))
             except Exception:
                 pass
         payload_end = var_header_start + rem_len
-        payload = pkt[idx:payload_end].decode("utf-8", errors="ignore")
-        return topic, payload
+        try:
+            return topic, pkt[idx:payload_end].decode("utf-8")
+        except UnicodeDecodeError:
+            return None
 
     def close(self):
         self.running = False
@@ -383,71 +450,39 @@ class P2PManager:
 
     def __init__(self, room_id: Optional[str] = None, auth_key: Optional[str] = None, client_url: Optional[str] = None):
         self.room_id = room_id or secrets.token_hex(6)
-        self.auth_key = auth_key or secrets.token_urlsafe(18)
+        self.auth_key = auth_key or secrets.token_urlsafe(32)
         self.client_url = (client_url or DEFAULT_HOSTED_CLIENT_URL).rstrip("/")
-        self.created_at = time.time()
+        parsed = urlsplit(self.client_url)
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+                or parsed.query or parsed.fragment):
+            raise ValueError("BRIDGE_CLIENT_URL must be an HTTPS URL without credentials, query, or fragment")
         self.crypto = P2PCrypto(self.auth_key)
         self.relay_client: Optional[MiniMQTTClient] = None
         self.worker_thread: Optional[threading.Thread] = None
         self.running = False
-        self.active_broker_idx = 0
+        self.active_broker_idx = int(os.environ.get("BRIDGE_RELAY_INDEX", "0"))
+        if not 0 <= self.active_broker_idx < len(DEFAULT_MQTT_BROKERS):
+            raise ValueError("BRIDGE_RELAY_INDEX must be 0, 1, or 2")
+        self._prompt_lock = threading.Lock()
+        self._prompt_results = {}
 
     def generate_p2p_url(self) -> str:
         """Constructs secure P2P pairing URL pointing to the hosted static web client."""
-        ts = int(time.time())
-        broker_idx = getattr(self, "active_broker_idx", 0)
-        return f"{self.client_url}/?v={ts}#p2p=1&room={self.room_id}&key={self.auth_key}&broker={broker_idx}"
+        fragment = urlencode({"p2p": 1, "room": self.room_id, "key": self.auth_key,
+                              "broker": self.active_broker_idx})
+        return f"{self.client_url}/#{fragment}"
 
-    def generate_lan_url(self, lan_ip: str, port: int) -> str:
-        """Constructs direct local LAN URL when --expose-lan is explicitly enabled."""
-        return f"http://{lan_ip}:{port}"
-
-    def get_pairing_banner(self, lan_ip: str = "127.0.0.1", port: int = 8765, is_lan_exposed: bool = False, mdns_host: str = "") -> str:
-        """Generates terminal ASCII QR code and pairing instructions for the active mode."""
-        if is_lan_exposed:
-            lan_url = self.generate_lan_url(lan_ip, port)
-            qr_ascii = print_qr_code(lan_url)
-            banner = [
-                "\n" + "═" * 58,
-                "  🌐 DIRECT LAN IP EXPOSURE ENABLED (--expose-lan)",
-                "  Mac IP address and port are open on the local network.",
-                "═" * 58,
-                qr_ascii,
-                f"  Phone URL:   {lan_url}",
-            ]
-            if mdns_host:
-                banner.append(f"  mDNS URL:    http://{mdns_host}:{port}")
-            banner.extend([
-                "═" * 58,
-                "  📱 Scan the QR code above with your phone camera to connect",
-                "═" * 58 + "\n"
-            ])
-            return "\n".join(banner)
-        else:
-            p2p_url = self.generate_p2p_url()
-            qr_ascii = print_qr_code(p2p_url)
-            banner = [
-                "\n" + "═" * 58,
-                "  🔒 P2P ZERO-EXPOSURE TERMINAL BRIDGE ACTIVE (Default)",
-                "  Mac IP is NOT exposed to the local network (Localhost only).",
-                "═" * 58,
-                qr_ascii,
-                f"  Pairing URL: {p2p_url}",
-                f"  Room ID:     {self.room_id}",
-                f"  E2EE Key:    {self.auth_key[:4]}••••••••••••••••",
-                "═" * 58,
-                "  📱 Scan with Phone to open the P2P Web App",
-                "  🔒 All prompts & terminal logs are end-to-end encrypted",
-                "  💡 On trusted Wi-Fi? Run with --expose-lan for direct local IP",
-                "═" * 58 + "\n"
-            ]
-            return "\n".join(banner)
-
-    def verify_auth_token(self, token: str) -> bool:
-        """Verifies incoming handshake token matches active session auth key."""
-        if not token:
-            return False
-        return secrets.compare_digest(token, self.auth_key)
+    def get_pairing_banner(self) -> str:
+        url = self.generate_p2p_url()
+        try:
+            qr = print_qr_code(url)
+        except ValueError:
+            qr = "Pairing URL exceeds QR capacity. Open the URL below."
+        return "\n".join([
+            "", "P2P ZERO-EXPOSURE TERMINAL BRIDGE",
+            qr, f"Pairing URL: {url}",
+            "Anyone with this link can control Bridge until it stops. Keep it private.", ""
+        ])
 
     def start_relay(self, router, target_manager):
         """Starts background P2P relay worker to service phone requests with zero open ports."""
@@ -465,95 +500,59 @@ class P2PManager:
     def _relay_loop(self, router, target_manager):
         topic_mac = f"pb/{self.room_id}/mac"
         topic_phone = f"pb/{self.room_id}/phone"
-        broker_idx = getattr(self, "active_broker_idx", 0)
-        active_broker_idx = broker_idx
-        consecutive_errors = 0
-
-        while self.running:
-            entry = DEFAULT_MQTT_BROKERS[broker_idx % len(DEFAULT_MQTT_BROKERS)]
-            if len(entry) >= 6:
-                host, port, is_ws, path, uname, pword = entry[:6]
-            else:
-                host, port = entry[:2]
-                is_ws, path, uname, pword = (port == 443), "/mqtt", None, None
-
-            client = None
-            try:
-                client = MiniMQTTClient(
-                    host=host,
-                    port=port,
-                    is_ws=is_ws,
-                    path=path,
-                    username=uname,
-                    password=pword,
-                    client_id=f"pb_mac_{self.room_id}"
-                )
-                client.connect()
-                client.subscribe(topic_mac)
-                self.relay_client = client
-                self.active_broker_idx = broker_idx
-                active_broker_idx = broker_idx
-                consecutive_errors = 0
-                logger.info("Connected to P2P relay broker %s for room %s", host, self.room_id)
-
-                last_ping = time.time()
-                while self.running and client.running:
-                    msg = client.recv_message(timeout=1.0)
-                    if msg:
-                        _, payload_str = msg
-                        threading.Thread(
-                            target=self._handle_p2p_message,
-                            args=(client, topic_phone, payload_str, router, target_manager),
-                            daemon=True
-                        ).start()
-
-                    if time.time() - last_ping > 20:
-                        client.ping()
-                        last_ping = time.time()
-
-            except Exception as e:
-                logger.debug("P2P relay loop (%s) reconnecting: %s", host, e)
-                consecutive_errors += 1
-                if consecutive_errors >= 3:
-                    broker_idx = (broker_idx + 1) % len(DEFAULT_MQTT_BROKERS)
-                    consecutive_errors = 0
-                else:
-                    broker_idx = active_broker_idx
-                time.sleep(2.0)
-            finally:
-                if client:
+        host, port, is_ws, path, uname, pword = DEFAULT_MQTT_BROKERS[self.active_broker_idx]
+        slots = threading.BoundedSemaphore(16)
+        workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="BridgeRelay")
+        try:
+            while self.running:
+                client = MiniMQTTClient(host=host, port=port, is_ws=is_ws, path=path,
+                                        username=uname, password=pword,
+                                        client_id=f"pb_mac_{secrets.token_hex(8)}")
+                try:
+                    client.connect()
+                    client.subscribe(topic_mac)
+                    self.relay_client = client
+                    last_ping = time.monotonic()
+                    while self.running and client.running:
+                        msg = client.recv_message(timeout=1)
+                        if msg and msg[0] == topic_mac and slots.acquire(blocking=False):
+                            task = workers.submit(self._handle_live_message, client, topic_phone,
+                                                  msg[1], router, target_manager)
+                            task.add_done_callback(lambda _: slots.release())
+                        now = time.monotonic()
+                        if now - client.last_pong > 45:
+                            raise ConnectionError("Relay heartbeat timed out")
+                        if now - last_ping > 20:
+                            client.ping()
+                            last_ping = now
+                except (OSError, ValueError) as exc:
+                    logger.debug("Relay connection failed: %s", exc)
+                finally:
                     client.close()
+                if self.running:
+                    time.sleep(2)
+        finally:
+            workers.shutdown(wait=True, cancel_futures=True)
+
+    def _handle_live_message(self, client, topic, payload, router, target_manager):
+        if self.running and client.running:
+            self._handle_p2p_message(client, topic, payload, router, target_manager)
 
     def _handle_p2p_message(self, client: MiniMQTTClient, reply_topic: str, payload_str: str, router, target_manager):
+        if len(payload_str) > MAX_PACKET_SIZE:
+            return
         try:
-            payload_str = payload_str.strip()
-            try:
-                raw_data = json.loads(payload_str)
-            except json.JSONDecodeError:
-                decoder = json.JSONDecoder()
-                raw_data, _ = decoder.raw_decode(payload_str)
-            # Decrypt if encrypted envelope
-            if isinstance(raw_data, dict) and "ct" in raw_data and "nonce" in raw_data and "tag" in raw_data:
-                try:
-                    decrypted_text = self.crypto.decrypt(raw_data)
-                    req = json.loads(decrypted_text)
-                    is_encrypted = True
-                except Exception as e:
-                    logger.warning("Failed to decrypt incoming P2P message: %s", e)
-                    return
-            else:
-                req = raw_data
-                is_encrypted = False
-                key = req.get("key", "")
-                if not self.verify_auth_token(key):
-                    err_resp = {"id": req.get("id"), "action": "error", "error": "Unauthorized key"}
-                    client.publish(reply_topic, json.dumps(err_resp))
-                    return
-
-            req_id = req.get("id")
-            action = req.get("action")
-            logger.info("Incoming P2P request: action='%s' id=%s", action, req_id)
-
+            envelope = json.loads(payload_str)
+            req = json.loads(self.crypto.decrypt(envelope))
+        except (ValueError, TypeError, KeyError, RecursionError):
+            return
+        if not isinstance(req, dict):
+            return
+        req_id = req.get("id")
+        if type(req_id) not in (str, int) or len(str(req_id)) > 128:
+            return
+        action = req.get("action")
+        try:
             response_payload = None
 
             if action == "ping":
@@ -565,33 +564,18 @@ class P2PManager:
 
             elif action == "get_targets":
                 targets = target_manager.get_targets() if target_manager else []
-                targets_dict = []
-                for t in targets:
-                    td = t.to_dict()
-                    if td.get("cmd") and len(td["cmd"]) > 120:
-                        td["cmd"] = td["cmd"][:117] + "..."
-                    if td.get("metadata"):
-                        td["metadata"] = {
-                            k: v for k, v in td["metadata"].items()
-                            if k in ("compact_cwd", "short_cmd", "tty_short", "alias_id", "win_name", "instance_index", "instance_total")
-                        }
-                    targets_dict.append(td)
-                default_t = "auto"
-                for t in targets:
-                    if t.agent in ("claude", "codex", "opencode", "aider", "agy") and t.id != "focused":
-                        default_t = t.id
-                        break
-                logger.info("Handled P2P get_targets: responding with %d targets", len(targets_dict))
+                targets_dict = [target.to_client_dict() for target in targets]
+                default = target_manager.pick_auto(targets) if target_manager else None
                 response_payload = {
                     "id": req_id,
                     "action": "targets_response",
                     "targets": targets_dict,
-                    "default_target": default_t
+                    "default_target": default.id if default else "auto"
                 }
 
             elif action == "get_tail":
                 target_id = req.get("target", "auto")
-                lines_count = int(req.get("lines", 40))
+                lines_count = min(200, max(1, int(req.get("lines", 40))))
 
                 target = target_manager.resolve(target_id) if target_manager else None
                 if target and target.id == "focused":
@@ -599,7 +583,7 @@ class P2PManager:
                     if alt_target and alt_target.id != "focused":
                         target = alt_target
 
-                if not target:
+                if not target or not session_is_current(target):
                     response_payload = {
                         "id": req_id,
                         "action": "tail_response",
@@ -629,26 +613,43 @@ class P2PManager:
                 act = req.get("act", "execute")
 
                 prompt_req = PromptRequest(prompt=prompt_text, target=target_id, action=act)
-                result = router.route(prompt_req) if router else None
+                response_payload = self._route_prompt_once(req_id, prompt_req, router)
 
-                response_payload = {
-                    "id": req_id,
-                    "action": "prompt_response",
-                    "success": result.success if result else False,
-                    "result": result.to_dict() if result else {}
-                }
 
             if response_payload is not None:
-                json_str = json.dumps(response_payload)
-                logger.debug("Publishing P2P response for %s (len=%d) to %s", action, len(json_str), reply_topic)
-                if is_encrypted:
-                    env = self.crypto.encrypt(json_str)
-                    client.publish(reply_topic, json.dumps(env))
-                else:
-                    client.publish(reply_topic, json_str)
+                envelope = self.crypto.encrypt(json.dumps(response_payload))
+                client.publish(reply_topic, json.dumps(envelope))
+        except Exception:
+            logger.exception("Error processing P2P message")
 
-        except Exception as e:
-            logger.exception("Error processing P2P message: %s", e)
+    def _route_prompt_once(self, request_id, request, router):
+        response = {"id": request_id, "action": "prompt_response", "success": False}
+        if not valid_prompt(request):
+            return dict(response, error="Invalid prompt request.")
+        fingerprint = hashlib.sha256(
+            json.dumps([request.prompt, request.target, request.action]).encode()
+        ).digest()
+        # Keep prompt IDs for the life of the pairing key. Eviction would permit replay.
+        with self._prompt_lock:
+            previous = self._prompt_results.get(request_id)
+            if previous is not None:
+                digest, result = previous
+                if digest == fingerprint:
+                    return result
+                return dict(response, error="Request ID already used.")
+            if len(self._prompt_results) >= MAX_PROMPT_REQUESTS:
+                return dict(response, error="Pairing request limit reached. Restart Bridge to pair again.")
+            self._prompt_results[request_id] = (fingerprint, dict(response, error="Delivery is in progress or unknown."))
+        try:
+            result = router.route(request) if router else None
+            if result is not None:
+                response = dict(response, success=result.success, result=result.to_dict())
+        except Exception:
+            logger.exception("Prompt delivery failed")
+            response = dict(response, error="Delivery status unknown.")
+        with self._prompt_lock:
+            self._prompt_results[request_id] = (fingerprint, response)
+        return response
 
     def stop(self):
         self.running = False

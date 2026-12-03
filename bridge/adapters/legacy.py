@@ -1,29 +1,30 @@
 """
 Legacy Paste Adapter.
 Provides fallback / backward-compatible delivery to the currently focused macOS window using
-the clipboard (pbcopy) and AppleScript System Events keystrokes.
+the pasteboard and AppleScript System Events keystrokes.
 """
 
 import subprocess
-import time
+from bridge.adapters.clipboard import paste_with_clipboard
 from typing import Optional
 
-from bridge.adapters.base import TerminalAdapter
+from bridge.adapters.base import TerminalAdapter, is_single_line_input
 from bridge.models import Target, DeliveryResult
 
 
 def _format_applescript_error(e: Exception) -> str:
     """Extracts stderr from CalledProcessError and checks for macOS permission issues."""
+    if isinstance(e, subprocess.TimeoutExpired):
+        return "macOS automation timed out. Check the destination before resending."
     if isinstance(e, subprocess.CalledProcessError) and e.stderr:
-        err_msg = e.stderr.decode("utf-8", errors="replace").strip()
+        err_msg = (e.stderr.decode("utf-8", errors="replace") if isinstance(e.stderr, bytes) else e.stderr).strip()
         if "1002" in err_msg or "not allowed to send keystrokes" in err_msg or "-1743" in err_msg:
             return (
                 "macOS Accessibility permission required: Allow Terminal/IDE in "
-                "System Settings -> Privacy & Security -> Accessibility to send keystrokes to active windows. "
-                "(Prompt copied to clipboard; press ⌘V to paste manually)"
+                "System Settings -> Privacy & Security -> Accessibility to send keystrokes to active windows."
             )
         return f"AppleScript error: {err_msg}"
-    return str(e)
+    return str(e) if isinstance(e, RuntimeError) else "macOS automation failed."
 
 
 class LegacyPasteAdapter(TerminalAdapter):
@@ -46,10 +47,10 @@ class LegacyPasteAdapter(TerminalAdapter):
                 error="Prompt text is empty."
             )
 
-        if action == "interrupt" or text == "\x03":
+        if action == "interrupt":
             try:
                 applescript = 'tell application "System Events" to keystroke "c" using control down'
-                subprocess.run(["osascript", "-e", applescript], check=True, capture_output=True, timeout=3.0)
+                subprocess.run(["/usr/bin/osascript", "-e", applescript], check=True, capture_output=True, timeout=3.0)
                 return DeliveryResult(
                     success=True,
                     target_id=target.id,
@@ -66,10 +67,10 @@ class LegacyPasteAdapter(TerminalAdapter):
                     error=f"Interrupt failed: {_format_applescript_error(e)}"
                 )
 
-        if action == "raw_enter" or text == "\n":
+        if action == "raw_enter":
             try:
                 applescript = 'tell application "System Events" to key code 36'
-                subprocess.run(["osascript", "-e", applescript], check=True, capture_output=True, timeout=3.0)
+                subprocess.run(["/usr/bin/osascript", "-e", applescript], check=True, capture_output=True, timeout=3.0)
                 return DeliveryResult(
                     success=True,
                     target_id=target.id,
@@ -86,80 +87,27 @@ class LegacyPasteAdapter(TerminalAdapter):
                     error=f"Return failed: {_format_applescript_error(e)}"
                 )
 
-        # 1. Preserve current clipboard content
-        prev_clipboard = None
+        if action not in ("paste_and_enter", "execute") and not is_single_line_input(text):
+            return DeliveryResult(False, target.id, target.name, self.name,
+                                  error="Paste-only mode accepts single-line text.")
+        submit = "\n        delay 0.05\n        if not frontmost then error \"Focused application changed\"\n        key code 36" if action in ("paste_and_enter", "execute") else ""
+        script = f'''
+        tell application "System Events"
+            set activeApp to first application process whose frontmost is true
+            tell activeApp
+                if not frontmost then error "Focused application changed"
+                keystroke "v" using command down{submit}
+            end tell
+        end tell
+        return "OK"
+        '''
         try:
-            p = subprocess.run(["pbpaste"], capture_output=True, timeout=1.0)
-            if p.returncode == 0:
-                prev_clipboard = p.stdout
-        except Exception:
-            pass
-
-        success = False
-        try:
-            # 2. Put prompt into macOS clipboard
-            subprocess.run(
-                ["pbcopy"],
-                input=text.encode("utf-8"),
-                check=True,
-                timeout=2.0
-            )
-
-            press_enter = action in ("paste_and_enter", "execute")
-
-            # 3. AppleScript keystrokes via System Events
-            if press_enter:
-                applescript = (
-                    'tell application "System Events"\n'
-                    '    keystroke "v" using command down\n'
-                    '    delay 0.05\n'
-                    '    key code 36\n'
-                    'end tell'
-                )
-            else:
-                applescript = 'tell application "System Events" to keystroke "v" using command down'
-
-            subprocess.run(
-                ["osascript", "-e", applescript],
-                check=True,
-                capture_output=True,
-                timeout=3.0
-            )
-            success = True
-
-            return DeliveryResult(
-                success=True,
-                target_id=target.id,
-                target_name="Focused Application",
-                adapter_used=self.name,
-                message="Pasted into currently focused Mac application"
-            )
-
-        except subprocess.TimeoutExpired:
-            return DeliveryResult(
-                success=False,
-                target_id=target.id,
-                target_name="Focused Application",
-                adapter_used=self.name,
-                error="Timed out attempting to paste into active application"
-            )
-        except Exception as e:
-            return DeliveryResult(
-                success=False,
-                target_id=target.id,
-                target_name="Focused Application",
-                adapter_used=self.name,
-                error=f"Legacy paste failed: {_format_applescript_error(e)}"
-            )
-        finally:
-            # Only restore previous clipboard if automated paste succeeded.
-            # If paste failed, keep prompt on clipboard so user can press ⌘V manually.
-            if success and prev_clipboard is not None:
-                def _restore(data):
-                    time.sleep(0.35)
-                    try:
-                        subprocess.run(["pbcopy"], input=data, timeout=1.0)
-                    except Exception:
-                        pass
-                import threading
-                threading.Thread(target=_restore, args=(prev_clipboard,), daemon=True).start()
+            outcome = paste_with_clipboard(text, script)
+            outcome.check_returncode()
+            if outcome.stdout.strip() != "OK":
+                raise RuntimeError("Delivery could not be confirmed")
+            return DeliveryResult(True, target.id, "Focused Application", self.name,
+                                  message="Pasted into currently focused Mac application")
+        except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+            return DeliveryResult(False, target.id, "Focused Application", self.name,
+                                  error=f"Legacy paste failed: {_format_applescript_error(exc)}")

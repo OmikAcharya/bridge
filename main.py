@@ -16,9 +16,18 @@ if __name__ == "__main__":
         "--expose-lan",
         action="store_true",
         default=False,
-        help="Exclusively expose Mac IP address and port on the local network (default: False, P2P localhost only)"
+        help="Enable authenticated HTTPS LAN access (requires a TLS certificate, key and token)"
+    )
+
+    parser.add_argument(
+        "--enable-focused-app",
+        action="store_true",
+        help="Show the Focused App target for the active Mac window",
     )
 
     args = parser.parse_args()
-    port = args.opt_port or args.port
-    run(port=port, expose_lan=args.expose_lan)
+    port = args.opt_port if args.opt_port is not None else args.port
+    try:
+        run(port=port, expose_lan=args.expose_lan, enable_focused_app=args.enable_focused_app)
+    except (ValueError, OSError) as exc:
+        parser.exit(1, f"bridge: {exc}\n")

@@ -6,6 +6,11 @@ from abc import ABC, abstractmethod
 from bridge.models import Target, DeliveryResult
 
 
+def is_single_line_input(text: str) -> bool:
+    return all(ord(char) >= 32 and not 127 <= ord(char) <= 159 and char not in "\u2028\u2029"
+               for char in text)
+
+
 class TerminalAdapter(ABC):
     """Abstract base class for all terminal injection adapters."""
 

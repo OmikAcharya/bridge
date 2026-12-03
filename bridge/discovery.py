@@ -3,7 +3,9 @@ macOS Session Discovery module for Prompt Bridge.
 Inspects running terminal sessions, processes, working directories, and active coding agents.
 """
 
+import hashlib
 import os
+import threading
 import re
 import time
 import subprocess
@@ -69,21 +71,21 @@ class SessionDiscovery:
 
     def __init__(self, cache_ttl: float = 1.5):
         self.cache_ttl = cache_ttl
+        self._cache_lock = threading.Lock()
         self._last_discovery_time: float = 0.0
         self._cached_targets: List[Target] = []
         self._cached_sessions: Dict[str, SessionInfo] = {}
 
     def get_active_targets(self, force_refresh: bool = False) -> List[Target]:
         """Returns a list of active Target instances."""
-        now = time.time()
-        if not force_refresh and (now - self._last_discovery_time < self.cache_ttl):
-            return list(self._cached_targets)
-
-        targets, sessions = self._discover()
-        self._cached_targets = targets
-        self._cached_sessions = sessions
-        self._last_discovery_time = now
-        return list(targets)
+        with self._cache_lock:
+            if not force_refresh and time.monotonic() - self._last_discovery_time < self.cache_ttl:
+                return list(self._cached_targets)
+            targets, sessions = self._discover()
+            self._cached_targets = targets
+            self._cached_sessions = sessions
+            self._last_discovery_time = time.monotonic()
+            return list(targets)
 
     def get_session_for_tty(self, tty: str) -> Optional[SessionInfo]:
         """Returns runtime session info for a given TTY path."""
@@ -107,46 +109,31 @@ class SessionDiscovery:
 
         targets: List[Target] = []
         sessions_map: Dict[str, SessionInfo] = {}
-        seen_ids: Dict[str, int] = {}
+        private_ttys = {tty for tty, procs in procs_by_tty.items()
+                        if any(proc["pid"] == os.getpid() for proc in procs)}
+        for fd in (0, 1, 2):
+            if os.isatty(fd):
+                private_ttys.add(os.ttyname(fd))
 
-        for tty in sorted(normalized_ttys):
+        for tty in sorted(normalized_ttys - private_ttys):
             tab_info = terminal_tabs.get(tty) or iterm_sessions.get(tty) or {}
             procs = procs_by_tty.get(tty, [])
-            app_name = tab_info.get("app", "Terminal" if tty in terminal_tabs else "iTerm" if tty in iterm_sessions else "Terminal")
+            if not tab_info or not procs:
+                continue
+            app_name = tab_info["app"]
 
-            # Determine foreground / most specific agent process
-            best_proc = None
-            agent_name = "Terminal"
-            agent_type = "terminal"
-            cwd = ""
-
-            # Check processes from child to parent (deepest first)
-            for p in reversed(procs):
-                cmd = p["cmd"]
-                if "main.py" in cmd or "hi.py" in cmd or "test_discovery" in cmd or "test_classifier" in cmd:
-                    continue
-                name, atype = classify_command(cmd)
-                if atype not in ("shell", "terminal"):
-                    best_proc = p
-                    agent_name = name
-                    agent_type = atype
-                    cwd = p.get("cwd", "")
-                    break
-
-            if not best_proc and procs:
-                # Find any process with cwd
-                for p in reversed(procs):
-                    if p.get("cwd"):
-                        cwd = p.get("cwd")
-                        break
-                # Fall back to top non-bridge process
-                for p in reversed(procs):
-                    if "main.py" not in p["cmd"] and "hi.py" not in p["cmd"] and "test_" not in p["cmd"]:
-                        best_proc = p
-                        name, atype = classify_command(p["cmd"])
-                        agent_name = name
-                        agent_type = atype
-                        break
+            # Prefer a recognized interactive agent in the foreground process group.
+            foreground = sorted((proc for proc in procs if proc.get("foreground", True)),
+                                key=lambda proc: proc["pid"])
+            candidates = [(proc, *classify_command(proc["cmd"])) for proc in foreground]
+            if not candidates:
+                continue
+            best_proc, agent_name, agent_type = next(
+                (item for item in candidates if item[2] not in ("shell", "terminal")), candidates[0]
+            )
+            cwd = best_proc.get("cwd", "") or next(
+                (proc["cwd"] for proc in foreground if proc.get("cwd")), ""
+            )
 
             folder_name = os.path.basename(cwd) if cwd else ""
             if folder_name == os.environ.get("USER", ""):
@@ -163,17 +150,8 @@ class SessionDiscovery:
                 name_label = f"{agent_name} ({tty_short})"
                 full_display = f"{agent_name} [{tty_short}]"
 
-            # Build stable target ID
-            slug_agent = agent_type.lower()
-            slug_folder = re.sub(r'[^a-zA-Z0-9_-]', '', folder_name.lower()) if folder_name else ""
-            base_id = f"{slug_agent}-{slug_folder}" if slug_folder and slug_folder != "~" else f"{slug_agent}-{tty_short}"
-            
-            if base_id in seen_ids:
-                seen_ids[base_id] += 1
-                target_id = f"{base_id}-{seen_ids[base_id]}"
-            else:
-                seen_ids[base_id] = 1
-                target_id = base_id
+            identity = f"{app_name}:{tty}:{best_proc['pid']}:{best_proc.get('started', '')}:{agent_type}"
+            target_id = "session-" + hashlib.sha256(identity.encode()).hexdigest()[:32]
 
             is_busy = tab_info.get("busy", False)
             status = "busy" if is_busy else "ready"
@@ -205,6 +183,7 @@ class SessionDiscovery:
                 tab_idx=tab_info.get("tab_idx"),
                 adapter=adapter_hint,
                 metadata={
+                    "process_started": best_proc.get("started"),
                     "tty_short": tty_short,
                     "compact_cwd": compact_cwd,
                     "win_name": win_title,
@@ -271,16 +250,9 @@ class SessionDiscovery:
                     set tIdx to 1
                     repeat with t in every tab of w
                         set ttyName to tty of t
-                        set winName to name of w
-                        set customTitle to custom title of t
                         set isSelected to selected of t
                         set isBusy to busy of t
-                        set procList to processes of t
-                        set procStr to ""
-                        repeat with p in procList
-                            set procStr to procStr & p & ","
-                        end repeat
-                        set outText to outText & wIdx & "<SEP>" & tIdx & "<SEP>" & ttyName & "<SEP>" & isSelected & "<SEP>" & isBusy & "<SEP>" & procStr & "<SEP>" & winName & "<END_ROW>"
+                        set outText to outText & wIdx & "<SEP>" & tIdx & "<SEP>" & ttyName & "<SEP>" & isSelected & "<SEP>" & isBusy & "<END_ROW>"
                         set tIdx to tIdx + 1
                     end repeat
                 end try
@@ -291,14 +263,14 @@ class SessionDiscovery:
         '''
         tabs = {}
         try:
-            res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=2.5)
+            res = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, text=True, timeout=2.5)
             if res.returncode == 0 and res.stdout.strip():
                 for row in res.stdout.strip().split("<END_ROW>"):
                     if not row.strip():
                         continue
                     parts = row.strip().split("<SEP>")
-                    if len(parts) >= 7:
-                        w_idx, t_idx, tty, sel, busy, procs, win_name = parts[:7]
+                    if len(parts) == 5:
+                        w_idx, t_idx, tty, sel, busy = parts
                         tabs[tty] = {
                             "app": "Terminal",
                             "win_idx": int(w_idx) if w_idx.isdigit() else 1,
@@ -306,8 +278,7 @@ class SessionDiscovery:
                             "tty": tty,
                             "selected": sel.lower() == "true",
                             "busy": busy.lower() == "true",
-                            "procs": [p.strip() for p in procs.split(",") if p.strip()],
-                            "win_name": win_name
+
                         }
         except Exception:
             pass
@@ -332,9 +303,8 @@ class SessionDiscovery:
                     set sIdx to 1
                     repeat with s in every session of t
                         set ttyName to tty of s
-                        set sessName to name of s
                         set isAtPrompt to is at shell prompt of s
-                        set outText to outText & wIdx & "<SEP>" & tIdx & "<SEP>" & sIdx & "<SEP>" & ttyName & "<SEP>" & (not isAtPrompt) & "<SEP>" & sessName & "<END_ROW>"
+                        set outText to outText & wIdx & "<SEP>" & tIdx & "<SEP>" & sIdx & "<SEP>" & ttyName & "<SEP>" & (not isAtPrompt) & "<END_ROW>"
                         set sIdx to sIdx + 1
                     end repeat
                     set tIdx to tIdx + 1
@@ -346,14 +316,14 @@ class SessionDiscovery:
         '''
         sessions = {}
         try:
-            res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=2.5)
+            res = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, text=True, timeout=2.5)
             if res.returncode == 0 and res.stdout.strip():
                 for row in res.stdout.strip().split("<END_ROW>"):
                     if not row.strip():
                         continue
                     parts = row.strip().split("<SEP>")
-                    if len(parts) >= 6:
-                        w_idx, t_idx, s_idx, tty, busy, sess_name = parts[:6]
+                    if len(parts) == 5:
+                        w_idx, t_idx, s_idx, tty, busy = parts
                         sessions[tty] = {
                             "app": "iTerm",
                             "win_idx": int(w_idx) if w_idx.isdigit() else 1,
@@ -361,7 +331,6 @@ class SessionDiscovery:
                             "sess_idx": int(s_idx) if s_idx.isdigit() else 1,
                             "tty": tty,
                             "busy": busy.lower() == "true",
-                            "win_name": sess_name
                         }
         except Exception:
             pass
@@ -371,7 +340,7 @@ class SessionDiscovery:
         """Discovers processes running on all TTYs and their working directories."""
         try:
             res = subprocess.run(
-                ["ps", "-eo", "pid,ppid,tty,args"],
+                ["/bin/ps", "-ax", "-o", "pid=,ppid=,tty=,pgid=,tpgid=,lstart=,args="],
                 capture_output=True,
                 text=True,
                 check=True,
@@ -383,11 +352,11 @@ class SessionDiscovery:
 
         tty_procs: Dict[str, List[Dict[str, Any]]] = {}
         pids = []
-        for line in lines[1:]:
-            parts = line.strip().split(None, 3)
-            if len(parts) >= 4:
+        for line in lines:
+            parts = line.strip().split(None, 10)
+            if len(parts) == 11:
                 try:
-                    pid, ppid, tty, cmd = int(parts[0]), int(parts[1]), parts[2], parts[3]
+                    pid, ppid, tty, cmd = int(parts[0]), int(parts[1]), parts[2], parts[10]
                 except ValueError:
                     continue
                 if tty.startswith("??"):
@@ -398,6 +367,8 @@ class SessionDiscovery:
                 tty_procs[tty_path].append({
                     "pid": pid,
                     "ppid": ppid,
+                    "started": " ".join(parts[5:10]),
+                    "foreground": parts[3] == parts[4],
                     "cmd": cmd
                 })
                 pids.append(pid)
@@ -409,7 +380,7 @@ class SessionDiscovery:
                     batch = pids[i:i+50]
                     pid_arg = ",".join(str(p) for p in batch)
                     lsof_res = subprocess.run(
-                        ["lsof", "-a", "-d", "cwd", "-p", pid_arg, "-Fn"],
+                        ["/usr/sbin/lsof", "-a", "-d", "cwd", "-p", pid_arg, "-Fn"],
                         capture_output=True,
                         text=True,
                         timeout=2.0
@@ -431,3 +402,20 @@ class SessionDiscovery:
                 pass
 
         return tty_procs
+
+
+def session_is_current(target: Target) -> bool:
+    started = target.metadata.get("process_started")
+    if not started:
+        return not target.id.startswith("session-")
+    try:
+        result = subprocess.run(["/bin/ps", "-p", str(target.pid), "-o", "tty=,pgid=,tpgid=,lstart="],
+                                capture_output=True, text=True, timeout=1)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    fields = result.stdout.split()
+    if len(fields) != 8:
+        return False
+    tty, group, foreground_group, *timestamp = fields
+    return (result.returncode == 0 and target.tty == f"/dev/{tty}"
+            and group == foreground_group and " ".join(timestamp) == started)
