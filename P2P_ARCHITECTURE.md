@@ -22,10 +22,10 @@ When connecting mobile devices to local development machines over untrusted netw
                                     ▼
 ┌────────────────────────────────────────────────────────────────────────┐
 │                        Public Relay Broker (WSS)                       │
-│                  (broker.emqx.io / broker.hivemq.com)                  │
+│                  (Shiftr / HiveMQ / EMQX)                  │
 └───────────────────────────────────┬────────────────────────────────────┘
                                     │
-                                    │ Outbound Socket Connection (TCP 1883)
+                                    │ Outbound TLS WebSocket
                                     ▼
 ┌────────────────────────────────────────────────────────────────────────┐
 │                       macOS Host Daemon (main.py)                      │
@@ -44,10 +44,10 @@ When connecting mobile devices to local development machines over untrusted netw
 ### 1. Key Derivation & Ephemeral Rooms
 - On startup, the host generates:
   - `room_id`: 12-character random hex string (`secrets.token_hex(6)`).
-  - `auth_key`: 24-character URL-safe random string (`secrets.token_urlsafe(18)`).
+  - `auth_key`: URL-safe secret generated from 32 random bytes (`secrets.token_urlsafe(32)`).
 - The key is communicated to the mobile client exclusively through the URL hash fragment:
   `https://omikacharya.github.io/bridge/#p2p=1&room=<room_id>&key=<auth_key>`
-- RFC 3986 specifies that URL fragments are processed strictly client-side by the user agent and are never transmitted over HTTP request lines or server access logs.
+- Browsers exclude URL fragments from HTTP requests. The hosted client can read the fragment and must be trusted with the key.
 
 ### 2. Subkey Derivation
 From the master key $K_{\text{master}}$, separate keys are derived for encryption and authentication:
@@ -70,7 +70,7 @@ From the master key $K_{\text{master}}$, separate keys are derived for encryptio
 ### 5. Decryption & Tamper Verification
 - Upon receipt of an envelope $\{N, C, T\}$:
   1. Compute expected tag $T' = \text{HMAC-SHA256}(K_{\text{mac}}, N \mathbin{\Vert} C)$.
-  2. Verify $T' == T$ using constant-time comparison (`secrets.compare_digest`).
+  2. Verify the tag using `secrets.compare_digest` on the host and WebCrypto HMAC verification in the browser.
   3. If verification fails, the payload is immediately dropped with zero execution or feedback.
   4. If verification passes, keystream is regenerated and ciphertext is XOR-decrypted to recover $P$.
 
@@ -80,24 +80,23 @@ From the master key $K_{\text{master}}$, separate keys are derived for encryptio
 
 ### Host Implementation (`bridge/p2p.py`)
 - Uses Python standard library `socket`, `ssl`, `struct`, and `threading`.
-- Implements `MiniMQTTClient`, supporting outbound WSS (port 443) and raw TCP (port 1883).
-- Connects outbound to `wss://public.cloud.shiftr.io:443/mqtt` with fallback to HiveMQ and EMQX.
+- Implements `MiniMQTTClient` and connects over TLS WebSockets to the selected broker. The pairing URL selects the same broker for the browser. Both peers reconnect to that broker.
 - Subscribes to `pb/<room_id>/mac` and publishes responses to `pb/<room_id>/phone`.
 
 ### Client Implementation (`bridge/server.py`, `docs/index.html`)
-- Uses browser native `WebSocket` over TLS (`wss://public.cloud.shiftr.io:443/mqtt`, fallback to HiveMQ/EMQX).
+- Uses native browser `WebSocket` over TLS and marks the daemon online after an authenticated round trip.
 - Implements `NanoMQTTWS`, a lightweight binary MQTT client with credential support.
 - Subscribes to `pb/<room_id>/phone` and publishes requests to `pb/<room_id>/mac`.
 
 ---
 
-## Security Guarantees
+## Security Properties
 
-| Property | Implementation Mechanism |
-| :--- | :--- |
-| **Zero Inbound Attack Surface** | Daemon binds exclusively to `127.0.0.1:8765`. Both host and mobile make outbound-only connections. |
-| **Confidentiality** | CTR mode stream encryption with distinct per-message 128-bit nonces. |
-| **Integrity & Authenticity** | HMAC-SHA256 Encrypt-then-MAC verification on every frame. |
-| **Replay Protection** | Ephemeral room identifiers and keys regenerated on every host process launch. |
-| **Zero Third-Party Trust** | Intermediate MQTT brokers route opaque ciphertext envelopes and possess no knowledge of plaintext or keys. |
-
+| Property | Implementation |
+| --- | --- |
+| Loopback default | The daemon binds to loopback by default. The phone and host make outbound relay connections. Direct LAN mode requires a TLS certificate and bearer token. |
+| Confidentiality and integrity | Separate encryption and MAC keys, fresh 128-bit nonces, and HMAC verification before dispatch. Both peers discard unauthenticated envelopes. |
+| Terminal-action replay protection | The daemon atomically reserves each terminal request ID for the life of the pairing and returns the recorded result for a duplicate. While delivery is in progress, a duplicate receives an unconfirmed status. |
+| Response correlation | The browser generates a random request ID and requires the verified reply to match both the request ID and expected response action. |
+| Relay visibility | The relay can see room identifiers, message timing, and sizes. It can drop, delay, or repeat traffic. |
+| Pairing credential | Anyone with the key can control sessions and read recent output. The daemon excludes its own terminal tab from discovery because it displays the pairing credential. Restart the daemon to rotate the key. |

@@ -2,6 +2,8 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
+    <meta name="referrer" content="no-referrer">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; script-src 'sha256-MM6yFY1/jOzc2JOA4sjbCMaFhf7/yhPVcyAsrqSNtQ4='; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' wss://public.cloud.shiftr.io wss://broker.hivemq.com:8884 wss://broker.emqx.io:8084">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content">
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -477,7 +479,15 @@
 
         /* Keyboard Open Layout Mode */
         body.keyboard-active {
-            padding: calc(4px + env(safe-area-inset-top)) 10px 4px 10px;
+            position: fixed;
+            top: var(--viewport-top, 0px);
+            inset-inline: 0;
+            padding: calc(4px + env(safe-area-inset-top)) 10px max(10px, env(safe-area-inset-bottom));
+        }
+
+        body.keyboard-active .client-view {
+            overflow-y: auto;
+            overscroll-behavior-y: contain;
         }
 
         body.keyboard-active header {
@@ -493,12 +503,14 @@
         }
 
         body.keyboard-active .editor-container {
-            min-height: 52px;
+            min-height: 68px;
+            max-height: min(15rem, 52%);
         }
 
-        body.keyboard-active textarea {
+        body.keyboard-active #prompt {
+            min-height: 0;
             padding: 8px 10px;
-            font-size: 14.5px;
+            font-size: 16px;
             line-height: 1.4;
         }
 
@@ -1703,7 +1715,8 @@
 
         let lastCleared = '';
         let availableTargets = [];
-        let selectedTargetId = localStorage.getItem('bridge_target_id') || 'auto';
+        let defaultTargetId = 'auto';
+        let selectedTargetId = localStorage.getItem('bridge_session_target_id') || 'auto';
         let promptHistory = JSON.parse(localStorage.getItem('bridge_prompt_history') || '[]');
         let lastSignature = '';
         let lastPromptText = '';
@@ -1768,11 +1781,11 @@
             isTailFetching = true;
 
             try {
-                let targetId = selectedTargetId;
-                // If user selected 'focused', route tail to active terminal/agent to show real output
-                if (targetId === 'focused') {
-                    const altTarget = availableTargets.find(t => t.id !== 'focused');
-                    targetId = altTarget ? altTarget.id : 'auto';
+                const selection = selectedTargetId;
+                const targetId = (selection === 'auto' || selection === 'focused') ? defaultTargetId : selection;
+                if (targetId === 'auto') {
+                    cockpitActivityContent.textContent = 'No terminal output available.';
+                    return;
                 }
 
                 let data = null;
@@ -1781,7 +1794,7 @@
                 } else {
                     if (activityAbortController) activityAbortController.abort();
                     activityAbortController = new AbortController();
-                    const res = await fetch(`/terminal/tail?target=${encodeURIComponent(targetId)}&lines=40`, {
+                    const res = await directFetch(`/terminal/tail?target=${encodeURIComponent(targetId)}&lines=40`, {
                         cache: 'no-store',
                         signal: activityAbortController.signal
                     });
@@ -1789,7 +1802,8 @@
                     data = await res.json();
                 }
 
-                if (data && data.success) {
+                if (selectedTargetId !== selection || data?.target_id !== targetId) return;
+                if (data.success) {
                     lastKnownIsBusy = Boolean(data.is_busy);
                     if (data.is_busy) {
                         headerAgentDot.classList.add('busy');
@@ -1828,25 +1842,20 @@
             }
         }
 
-        // Dynamic Viewport & Purely Height-Driven Grid Collapse
+        let viewportWidth = window.innerWidth;
         let baseViewportHeight = window.innerHeight;
 
         function updateViewportHeight() {
-            const currentH = window.visualViewport ? window.visualViewport.height : window.innerHeight;
-            document.documentElement.style.setProperty('--app-height', `${currentH}px`);
-
-            if (currentH > baseViewportHeight) {
-                baseViewportHeight = currentH;
+            const viewport = window.visualViewport;
+            const currentHeight = viewport?.height ?? window.innerHeight;
+            if (window.innerWidth !== viewportWidth) {
+                viewportWidth = window.innerWidth;
+                baseViewportHeight = window.innerHeight;
             }
-
-            // Grid collapses purely when keyboard opens
-            const isHeightRestricted = (baseViewportHeight - currentH > 130);
-
-            if (isHeightRestricted) {
-                document.body.classList.add('keyboard-active');
-            } else {
-                document.body.classList.remove('keyboard-active');
-            }
+            baseViewportHeight = Math.max(baseViewportHeight, window.innerHeight, currentHeight);
+            document.documentElement.style.setProperty('--app-height', `${Math.floor(currentHeight)}px`);
+            document.documentElement.style.setProperty('--viewport-top', `${viewport?.offsetTop ?? 0}px`);
+            document.body.classList.toggle('keyboard-active', baseViewportHeight - currentHeight > 100);
         }
 
         if (window.visualViewport) {
@@ -1993,7 +2002,6 @@
                     project: '',
                     path: '--',
                     badge: 'OFFLINE',
-                    cmd: '',
                     bannerName: 'No Target',
                     subtitle: 'No terminal target',
                     hasCollision: false,
@@ -2009,7 +2017,6 @@
                     project: 'Active Window',
                     path: 'Active Window',
                     badge: 'MAC',
-                    cmd: '',
                     bannerName: 'Mac · Active Window',
                     subtitle: 'Active application on Mac',
                     hasCollision: false,
@@ -2067,10 +2074,6 @@
                 badge = tty ? `${agent} · ${tty}` : agent;
             }
 
-            // Command (omit if redundant with agent or shell)
-            const rawCmd = (t.metadata && t.metadata.short_cmd) || '';
-            const cmd = (rawCmd && rawCmd.toLowerCase() !== agent.toLowerCase() && rawCmd.toLowerCase() !== 'terminal' && rawCmd.toLowerCase() !== 'zsh' && rawCmd.toLowerCase() !== 'bash') ? rawCmd : '';
-
             // Clean banner & subtitle display names
             let bannerName = '';
             let subtitle = '';
@@ -2090,7 +2093,6 @@
                 path,
                 tty,
                 badge,
-                cmd,
                 bannerName,
                 subtitle,
                 hasCollision,
@@ -2101,23 +2103,15 @@
         }
 
         function getResolvedTarget() {
-            if (selectedTargetId === 'auto') {
-                return availableTargets.find(t => t.agent && t.agent !== 'shell' && t.agent !== 'legacy' && t.id !== 'focused' && !t.is_busy) ||
-                       availableTargets.find(t => t.agent && t.agent !== 'shell' && t.agent !== 'legacy' && t.id !== 'focused') ||
-                       availableTargets.find(t => t.id !== 'focused') ||
-                       availableTargets[0] || null;
-            }
-            return availableTargets.find(t => t.id === selectedTargetId) || null;
+            const id = selectedTargetId === 'auto' ? defaultTargetId : selectedTargetId;
+            return availableTargets.find(target => target.id === id) || null;
         }
 
         function renderBentoGrid() {
             bentoGrid.innerHTML = '';
 
             // 1. Auto Tile (Full width on top)
-            const autoResolved = availableTargets.find(t => t.agent && t.agent !== 'shell' && t.agent !== 'legacy' && t.id !== 'focused' && !t.is_busy) ||
-                                 availableTargets.find(t => t.agent && t.agent !== 'shell' && t.agent !== 'legacy' && t.id !== 'focused') ||
-                                 availableTargets.find(t => t.id !== 'focused') ||
-                                 availableTargets[0];
+            const autoResolved = availableTargets.find(target => target.id === defaultTargetId);
             const autoTile = document.createElement('div');
             autoTile.className = `bento-tile full-width ${selectedTargetId === 'auto' ? 'active' : ''}`;
 
@@ -2139,10 +2133,12 @@
                         <div class="tile-dot"></div>
                         <span class="tile-title">Auto-detect Agent</span>
                     </div>
-                    <span class="tile-badge">${autoBadgeText}</span>
+                    <span class="tile-badge"></span>
                 </div>
-                <div class="tile-path">${autoRouteText}</div>
+                <div class="tile-path"></div>
             `;
+            autoTile.querySelector('.tile-badge').textContent = autoBadgeText;
+            autoTile.querySelector('.tile-path').textContent = autoRouteText;
             autoTile.addEventListener('click', () => selectTarget('auto'));
             bentoGrid.appendChild(autoTile);
 
@@ -2173,13 +2169,15 @@
                         <div class="tile-header">
                             <div class="tile-name-group">
                                 <div class="${dotClass}"></div>
-                                <span class="tile-title">${info.title}</span>
+                                <span class="tile-title"></span>
                             </div>
-                            <span class="tile-badge">${info.badge}</span>
+                            <span class="tile-badge"></span>
                         </div>
-                        <div class="tile-path">${info.path}${info.locTag ? ' · ' + info.locTag : ''}</div>
-                        ${info.cmd ? `<div class="tile-cmd">${info.cmd}</div>` : ''}
+                        <div class="tile-path"></div>
                     `;
+                    tile.querySelector('.tile-title').textContent = info.title;
+                    tile.querySelector('.tile-badge').textContent = info.badge;
+                    tile.querySelector('.tile-path').textContent = info.locTag ? `${info.path} · ${info.locTag}` : info.path;
                 }
                 tile.addEventListener('click', () => selectTarget(t.id));
                 bentoGrid.appendChild(tile);
@@ -2260,7 +2258,7 @@
 
         function selectTarget(targetId) {
             selectedTargetId = targetId;
-            localStorage.setItem('bridge_target_id', selectedTargetId);
+            localStorage.setItem('bridge_session_target_id', selectedTargetId);
             haptic(15);
             renderBentoGrid();
             updateActivityHeaderOptimistic();
@@ -2312,20 +2310,19 @@
                 if (isP2P) {
                     data = await p2pRequest('get_targets');
                 } else {
-                    const res = await fetch('/targets', { cache: 'no-store' });
+                    const res = await directFetch('/targets', { cache: 'no-store' });
                     if (!res.ok) throw new Error();
                     data = await res.json();
                 }
                 if (data && Array.isArray(data.targets)) {
                     availableTargets = data.targets;
-                    try {
-                        localStorage.setItem('bridge_targets_cache', JSON.stringify(availableTargets));
-                    } catch (e) {}
+                    defaultTargetId = data.default_target || 'auto';
+
                 }
 
-                const newSignature = JSON.stringify(availableTargets.map(t => [
-                    t.id, t.name, t.folder, t.status, t.is_busy, t.cwd, t.cmd, t.tty, t.win_idx, t.tab_idx, (t.metadata && t.metadata.instance_index)
-                ]));
+                const newSignature = JSON.stringify([defaultTargetId, availableTargets.map(t => [
+                    t.id, t.name, t.folder, t.status, t.is_busy, t.cwd, t.tty, t.win_idx, t.tab_idx, (t.metadata && t.metadata.instance_index)
+                ])]);
 
                 if (!force && newSignature === lastSignature) {
                     updateSendButtonLabel();
@@ -2354,8 +2351,9 @@
             }, 300);
         });
 
-        // Core Send function
+        let sendingPrompt = false;
         async function executePrompt(customText = null, action = null) {
+            if (sendingPrompt) return;
             const text = (customText !== null) ? customText : promptEl.value.trim();
             if (!text && action === null) {
                 promptEl.focus();
@@ -2366,30 +2364,34 @@
             const initialTitle = sendTitle.textContent;
             const initialSubtitle = sendSubtitle.textContent;
 
+            sendingPrompt = true;
             sendBtn.disabled = true;
+            cockpitSendBtn.disabled = true;
             sendTitle.textContent = 'Sending...';
 
             try {
                 const sendEnter = enterToggle.checked;
                 const resolvedAction = action || (sendEnter ? 'execute' : 'paste');
+                const target = getResolvedTarget();
+                if (!target) throw new Error('Select an active terminal session');
                 let data = null;
 
                 if (isP2P) {
                     const res = await p2pRequest('prompt', {
-                        target: selectedTargetId,
+                        target: target.id,
                         prompt: text,
                         act: resolvedAction
                     });
                     if (!res || !res.success) {
-                        throw new Error((res && res.error) ? res.error : 'P2P delivery failed');
+                        throw new Error(res.error || res.result?.error || 'P2P delivery failed');
                     }
                     data = res.result || { success: true, message: 'Delivered directly to session' };
                 } else {
-                    const res = await fetch('/prompt', {
+                    const res = await directFetch('/prompt', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({
-                            target: selectedTargetId,
+                            target: target.id,
                             prompt: text,
                             action: resolvedAction
                         })
@@ -2421,6 +2423,8 @@
                     sendBtn.classList.remove('success');
                     cockpitSendBtn.classList.remove('success');
                     sendBtn.disabled = false;
+                    cockpitSendBtn.disabled = false;
+                    sendingPrompt = false;
                     updateSendButtonLabel();
                     if (!cockpitModal.classList.contains('open')) {
                         promptEl.focus();
@@ -2435,6 +2439,8 @@
                 setTimeout(() => {
                     sendBtn.classList.remove('error');
                     sendBtn.disabled = false;
+                    cockpitSendBtn.disabled = false;
+                    sendingPrompt = false;
                     sendTitle.textContent = initialTitle;
                     sendSubtitle.textContent = initialSubtitle;
                 }, 2000);
@@ -2475,15 +2481,13 @@
         async function ping() {
             if (isP2P) {
                 try {
-                    if (isP2PReady) {
-                        await p2pRequest('ping');
-                        consecutivePingFails = 0;
-                        statusDot.classList.remove('offline');
-                    }
+                    if (mqttClient?.isConnected()) await checkRelay();
                 } catch (e) {
                     consecutivePingFails++;
                     if (consecutivePingFails >= 2) {
+                        isP2PReady = false;
                         statusDot.classList.add('offline');
+                        updateConnectionBadge('p2p_connecting');
                     }
                 }
                 return;
@@ -2492,7 +2496,7 @@
             try {
                 const controller = new AbortController();
                 const timeoutId = setTimeout(() => controller.abort(), 2500);
-                const res = await fetch('/ping', { cache: 'no-store', signal: controller.signal });
+                const res = await directFetch('/ping', { cache: 'no-store', signal: controller.signal });
                 clearTimeout(timeoutId);
                 if (res.ok) {
                     consecutivePingFails = 0;
@@ -2510,30 +2514,26 @@
 
         // Connection Security & Mode Indicator
         const connBadge = document.getElementById('connBadge');
-        function getP2PMetadata() {
-            const urlParams = new URLSearchParams(window.location.search);
-            const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
-            const room = hashParams.get('room') || urlParams.get('room');
-            const key = hashParams.get('key') || urlParams.get('key');
-            const brokerRaw = hashParams.get('broker') || urlParams.get('broker');
-            const broker = brokerRaw !== null ? parseInt(brokerRaw, 10) : 0;
-            return {
-                room: room ? room.trim() : '',
-                key: key ? key.trim() : '',
-                broker: isNaN(broker) ? 0 : broker,
-                hasMetadata: Boolean(room && key)
-            };
-        }
+        const fragment = new URLSearchParams(window.location.hash.slice(1));
+        const p2pRoom = fragment.get('room') || '';
+        const p2pKey = fragment.get('key') || '';
+        const isP2P = /^[a-zA-Z0-9_-]{1,64}$/.test(p2pRoom) && Boolean(p2pKey);
+        const directToken = isP2P ? '' : fragment.get('token') || '';
+        const relayIndex = Number(fragment.get('broker') || 0);
 
-        let p2pMetadata = getP2PMetadata();
-        let p2pRoom = p2pMetadata.room;
-        let p2pKey = p2pMetadata.key;
-        let isP2P = p2pMetadata.hasMetadata;
+        function directFetch(path, options = {}) {
+            const headers = new Headers(options.headers);
+            if (directToken) headers.set('Authorization', `Bearer ${directToken}`);
+            return fetch(path, { ...options, headers, redirect: 'error', cache: 'no-store' });
+        }
 
         let mqttClient = null;
         let isP2PReady = false;
-        let reqSeq = 1;
         const pendingRequests = new Map();
+        const responseActions = {
+            ping: 'pong', get_targets: 'targets_response',
+            get_tail: 'tail_response', prompt: 'prompt_response'
+        };
 
         function updateConnectionBadge(state = null) {
             if (!connBadge) return;
@@ -2563,7 +2563,7 @@
             if (isP2P) {
                 modalConnDot.className = isP2PReady ? 'conn-status-dot' : 'conn-status-dot offline';
                 modalConnTitle.textContent = isP2PReady ? 'P2P Encrypted Tunnel Active' : 'Connecting to P2P Relay...';
-                modalConnSub.textContent = isP2PReady ? 'Zero-Knowledge CTR-HMAC-SHA256 authenticated tunnel' : 'Attempting to establish relay connection...';
+                modalConnSub.textContent = isP2PReady ? 'Authenticated encrypted relay' : 'Attempting to establish relay connection...';
                 modalRoomId.textContent = p2pRoom || '--';
                 modalPingVal.textContent = lastPingMs !== null ? `${lastPingMs} ms` : 'Active';
             } else {
@@ -2598,7 +2598,7 @@
                         lastPingMs = Math.round(performance.now() - t0);
                         modalPingVal.textContent = `${lastPingMs} ms`;
                     } else {
-                        const res = await fetch('/ping', { cache: 'no-store' });
+                        const res = await directFetch('/ping', { cache: 'no-store' });
                         if (res.ok) {
                             lastPingMs = Math.round(performance.now() - t0);
                             modalPingVal.textContent = `${lastPingMs} ms`;
@@ -2622,6 +2622,9 @@
         }
 
         function hexToBytes(hex) {
+            if (typeof hex !== 'string' || hex.length % 2 || !/^[0-9a-f]*$/i.test(hex)) {
+                throw new Error('Invalid hex encoding');
+            }
             const bytes = new Uint8Array(hex.length >> 1);
             for (let i = 0; i < hex.length; i += 2) {
                 bytes[i >> 1] = parseInt(hex.substring(i, i + 2), 16);
@@ -2653,7 +2656,7 @@
                 const kEncBytes = await crypto.subtle.sign('HMAC', masterKey, enc.encode('enc'));
                 const kMacBytes = await crypto.subtle.sign('HMAC', masterKey, enc.encode('mac'));
                 this.kEnc = await crypto.subtle.importKey('raw', kEncBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-                this.kMac = await crypto.subtle.importKey('raw', kMacBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+                this.kMac = await crypto.subtle.importKey('raw', kMacBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
             }
 
             async encrypt(plaintext) {
@@ -2694,18 +2697,19 @@
 
             async decrypt(envelope) {
                 await this.readyPromise;
-                const dec = new TextDecoder();
+                if (!envelope || typeof envelope.ct !== 'string' || envelope.ct.length > 256 * 1024
+                        || envelope.nonce?.length !== 32 || envelope.tag?.length !== 64) {
+                    throw new Error('Invalid encrypted response');
+                }
+                const dec = new TextDecoder('utf-8', { fatal: true });
                 const nonce = hexToBytes(envelope.nonce);
                 const ct = hexToBytes(envelope.ct);
 
                 const macInput = new Uint8Array(nonce.length + ct.length);
                 macInput.set(nonce, 0);
                 macInput.set(ct, nonce.length);
-                const tagBytes = await crypto.subtle.sign('HMAC', this.kMac, macInput);
-                const expectedTag = bytesToHex(new Uint8Array(tagBytes));
-
-                if (expectedTag !== envelope.tag) {
-                    throw new Error('MAC verification failed - message tampered');
+                if (!await crypto.subtle.verify('HMAC', this.kMac, hexToBytes(envelope.tag), macInput)) {
+                    throw new Error('Invalid response authentication tag');
                 }
 
                 const numBlocks = Math.ceil(ct.length / 32);
@@ -2735,11 +2739,8 @@
 
         // Native Zero-Dependency MQTT v3.1.1 WebSocket Client
         class NanoMQTTWS {
-            constructor(brokers, clientId, onMessage, onConnect, onDisconnect, preferredBrokerIdx = 0) {
-                this.brokers = Array.isArray(brokers) ? brokers : [brokers];
-                this.brokerIdx = preferredBrokerIdx % this.brokers.length;
-                this.activeBrokerIdx = this.brokerIdx;
-                this.consecutiveFailures = 0;
+            constructor(broker, clientId, onMessage, onConnect, onDisconnect) {
+                this.broker = broker;
                 this.clientId = clientId;
                 this.onMessage = onMessage;
                 this.onConnect = onConnect;
@@ -2790,11 +2791,13 @@
             }
 
             connect() {
-                this._cleanup();
                 const wasConnected = this.isConnack;
+                this._cleanup();
                 this.isConnack = false;
+                if (wasConnected) this.onDisconnect?.();
+                this.incoming = new Uint8Array(0);
 
-                const item = this.brokers[this.brokerIdx % this.brokers.length];
+                const item = this.broker;
                 const url = typeof item === 'string' ? item : item.url;
                 this.username = (typeof item === 'object' && item.username) ? item.username : null;
                 this.password = (typeof item === 'object' && item.password) ? item.password : null;
@@ -2818,7 +2821,7 @@
 
                     socket.onmessage = (e) => {
                         if (this.ws !== socket) return;
-                        this._handleMessage(new Uint8Array(e.data));
+                        this._receive(new Uint8Array(e.data));
                     };
 
                     socket.onclose = () => {
@@ -2843,20 +2846,6 @@
                     this.onDisconnect();
                 }
 
-                if (hadConnection) {
-                    // Previous broker was healthy; stay on the same broker
-                    this.brokerIdx = this.activeBrokerIdx;
-                    this.consecutiveFailures = 0;
-                } else {
-                    this.consecutiveFailures++;
-                    if (this.consecutiveFailures >= 3) {
-                        this.brokerIdx = (this.brokerIdx + 1) % this.brokers.length;
-                        this.consecutiveFailures = 0;
-                    } else {
-                        this.brokerIdx = this.activeBrokerIdx;
-                    }
-                }
-
                 this.reconnectTimer = setTimeout(() => this.connect(), 1500);
             }
 
@@ -2866,8 +2855,6 @@
                         clearTimeout(this.reconnectTimer);
                         this.reconnectTimer = null;
                     }
-                    this.brokerIdx = this.activeBrokerIdx;
-                    this.consecutiveFailures = 0;
                     this.connect();
                 }
             }
@@ -2882,17 +2869,6 @@
                     bytes.push(byte);
                 } while (num > 0);
                 return new Uint8Array(bytes);
-            }
-
-            _decodeLength(buf, offset) {
-                let multiplier = 1, value = 0, idx = offset;
-                while (idx < buf.length) {
-                    const byte = buf[idx++];
-                    value += (byte & 127) * multiplier;
-                    multiplier *= 128;
-                    if ((byte & 128) === 0) break;
-                }
-                return { length: value, nextOffset: idx };
             }
 
             _sendConnect() {
@@ -2931,7 +2907,7 @@
             }
 
             _sendSubscribe(topic) {
-                if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+                if (!this.isConnected()) throw new Error('Relay disconnected');
                 const top = this.enc.encode(topic);
                 const payload = new Uint8Array(2 + 2 + top.length + 1);
                 payload[0] = 0x00; payload[1] = 0x01;
@@ -2947,6 +2923,7 @@
             }
 
             subscribe(topic) {
+                if (this.subscriptions.has(topic)) return;
                 this.subscriptions.add(topic);
                 if (this.isConnected()) {
                     this._sendSubscribe(topic);
@@ -2954,7 +2931,7 @@
             }
 
             publish(topic, payloadStr) {
-                if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+                if (!this.isConnected()) throw new Error('Relay disconnected');
                 const top = this.enc.encode(topic);
                 const pay = this.enc.encode(payloadStr);
                 const body = new Uint8Array(2 + top.length + pay.length);
@@ -2969,20 +2946,56 @@
                 this.ws.send(pkt);
             }
 
-            _handleMessage(buf) {
-                if (this.pingWatchdog) {
+            _receive(chunk) {
+                if (this.incoming.length + chunk.length > 256 * 1024) {
+                    this.ws.close();
+                    return;
+                }
+                const data = new Uint8Array(this.incoming.length + chunk.length);
+                data.set(this.incoming);
+                data.set(chunk, this.incoming.length);
+                let offset = 0;
+                while (offset + 1 < data.length) {
+                    let headerEnd = offset + 1;
+                    let length = 0;
+                    let multiplier = 1;
+                    let complete = false;
+                    while (headerEnd < data.length && multiplier <= 128 ** 3) {
+                        const byte = data[headerEnd++];
+                        length += (byte & 127) * multiplier;
+                        if (!(byte & 128)) {
+                            complete = true;
+                            break;
+                        }
+                        multiplier *= 128;
+                    }
+                    if (multiplier > 128 ** 3 || length > 256 * 1024) {
+                        this.ws.close();
+                        return;
+                    }
+                    if (!complete || headerEnd + length > data.length) break;
+                    this._handleMessage(data[offset], data.subarray(headerEnd, headerEnd + length));
+                    offset = headerEnd + length;
+                }
+                this.incoming = data.slice(offset);
+            }
+
+            _handleMessage(header, body) {
+                if (header === 0xd0 && body.length === 0) {
                     clearTimeout(this.pingWatchdog);
                     this.pingWatchdog = null;
+                    return;
                 }
-                const cmd = buf[0] & 0xf0;
-                if (cmd === 0x20) {
+                if (header === 0x20 && !this.isConnack) {
+                    if (body.length !== 2 || body[0] !== 0 || body[1] !== 0) {
+                        this.ws.close();
+                        return;
+                    }
                     if (this.connectTimeout) {
                         clearTimeout(this.connectTimeout);
                         this.connectTimeout = null;
                     }
                     this.isConnack = true;
-                    this.activeBrokerIdx = this.brokerIdx;
-                    this.consecutiveFailures = 0;
 
                     // Re-subscribe all active topics automatically
                     for (const topic of this.subscriptions) {
@@ -3006,68 +3019,68 @@
                     }, 15000);
 
                     if (this.onConnect) this.onConnect();
-                } else if (cmd === 0x30) {
-                    const { length: remLen, nextOffset: headerEnd } = this._decodeLength(buf, 1);
-                    const topLen = (buf[headerEnd] << 8) | buf[headerEnd + 1];
-                    const topic = this.dec.decode(buf.subarray(headerEnd + 2, headerEnd + 2 + topLen));
-                    const payload = this.dec.decode(buf.subarray(headerEnd + 2 + topLen, headerEnd + remLen));
-                    if (this.onMessage) this.onMessage(topic, payload);
+                } else if ((header & 0xfe) === 0x30 && this.isConnack && body.length >= 2) {
+                    const topicLength = (body[0] << 8) | body[1];
+                    if (!topicLength || topicLength + 2 > body.length) return;
+                    const topic = this.dec.decode(body.subarray(2, 2 + topicLength));
+                    const payload = this.dec.decode(body.subarray(2 + topicLength));
+                    this.onMessage?.(topic, payload);
                 }
             }
         }
 
         let p2pCrypto = null;
 
+        async function checkRelay() {
+            const wasReady = isP2PReady;
+            const socket = mqttClient.ws;
+            await p2pRequest('ping', {}, 2500);
+            if (socket !== mqttClient.ws || !mqttClient.isConnected()) return;
+            isP2PReady = true;
+            consecutivePingFails = 0;
+            statusDot.classList.remove('offline');
+            updateConnectionBadge('p2p');
+            if (!wasReady) {
+                fetchTargets(true);
+                fetchActivityTail();
+            }
+        }
+
         function initP2PRelay(room, key) {
             updateConnectionBadge('p2p_connecting');
-            try {
-                p2pCrypto = new E2EECryptoClient(key);
-                const brokers = [
-                    { url: 'wss://public.cloud.shiftr.io:443/mqtt', username: 'public', password: 'public' },
-                    'wss://broker.hivemq.com:8884/mqtt',
-                    'wss://broker.emqx.io:8084/mqtt'
-                ];
-                const clientId = 'phone_' + Math.random().toString(16).slice(2, 10);
-                const meta = getP2PMetadata();
-                const preferredBroker = meta.broker !== null ? meta.broker : 0;
-                mqttClient = new NanoMQTTWS(
-                    brokers,
-                    clientId,
-                    async (topic, payload) => {
-                        try {
-                            const raw = JSON.parse(payload);
-                            let data = raw;
-                            if (raw && raw.ct && raw.nonce && raw.tag && p2pCrypto) {
-                                const decryptedJson = await p2pCrypto.decrypt(raw);
-                                data = JSON.parse(decryptedJson);
-                            }
-                            if (data.id && pendingRequests.has(data.id)) {
-                                const { resolve } = pendingRequests.get(data.id);
-                                pendingRequests.delete(data.id);
-                                resolve(data);
-                            }
-                        } catch (err) {}
-                    },
-                    () => {
-                        mqttClient.subscribe(`pb/${room}/phone`);
-                        isP2PReady = true;
-                        statusDot.classList.remove('offline');
-                        updateConnectionBadge('p2p');
-                        setTimeout(() => {
-                            fetchTargets(true);
-                            fetchActivityTail();
-                        }, 150);
-                    },
-                    () => {
-                        isP2PReady = false;
-                        statusDot.classList.add('offline');
-                        updateConnectionBadge('p2p_offline');
-                    },
-                    preferredBroker
-                );
-            } catch (e) {
-                console.error('P2P relay init error:', e);
-            }
+            const brokers = [
+                { url: 'wss://public.cloud.shiftr.io:443/mqtt', username: 'public', password: 'public' },
+                'wss://broker.hivemq.com:8884/mqtt',
+                'wss://broker.emqx.io:8084/mqtt'
+            ];
+            const broker = brokers[relayIndex];
+            if (!broker || !window.isSecureContext || !globalThis.crypto?.subtle) return;
+            p2pCrypto = new E2EECryptoClient(key);
+            const topic = `pb/${room}/phone`;
+            mqttClient = new NanoMQTTWS(
+                broker,
+                'phone_' + crypto.randomUUID().replaceAll('-', '').slice(0, 16),
+                async (receivedTopic, payload) => {
+                    if (receivedTopic !== topic) return;
+                    try {
+                        const data = JSON.parse(await p2pCrypto.decrypt(JSON.parse(payload)));
+                        const request = pendingRequests.get(data.id);
+                        if (!request || request.expectedAction !== data.action) return;
+                        pendingRequests.delete(data.id);
+                        request.resolve(data);
+                    } catch (err) {}
+                },
+                () => {
+                    mqttClient.subscribe(topic);
+                    checkRelay().catch(() => {});
+                },
+                () => {
+                    isP2PReady = false;
+                    clearPendingP2PRequests('Relay disconnected. Check the terminal before resending.');
+                    statusDot.classList.add('offline');
+                    updateConnectionBadge('p2p_connecting');
+                }
+            );
         }
 
         function clearPendingP2PRequests(reason = 'Disconnected') {
@@ -3083,34 +3096,35 @@
         }
 
         async function p2pRequest(action, params = {}, timeoutMs = 12000) {
-            if (!mqttClient || !isP2PReady || !p2pCrypto) {
-                throw new Error('P2P not connected');
+            if (!mqttClient?.isConnected() || !p2pCrypto || (!isP2PReady && action !== 'ping')) {
+                throw new Error('Bridge is disconnected');
             }
-            const id = reqSeq++;
-            const msg = Object.assign({ id, action, key: p2pKey }, params);
-            const encryptedEnvelope = await p2pCrypto.encrypt(JSON.stringify(msg));
+            const id = crypto.randomUUID();
+            const envelope = await p2pCrypto.encrypt(JSON.stringify({ ...params, id, action }));
 
             return new Promise((resolve, reject) => {
                 const timeout = setTimeout(() => {
-                    if (pendingRequests.has(id)) {
-                        pendingRequests.delete(id);
-                        reject(new Error('P2P request timeout'));
-                    }
+                    pendingRequests.delete(id);
+                    reject(new Error(action === 'prompt'
+                        ? 'Delivery unconfirmed. Check the terminal before resending.'
+                        : 'Bridge did not respond'));
                 }, timeoutMs);
-
                 pendingRequests.set(id, {
-                    resolve: (data) => {
+                    expectedAction: responseActions[action],
+                    resolve: data => {
                         clearTimeout(timeout);
                         resolve(data);
                     },
-                    reject: (err) => {
-                        clearTimeout(timeout);
-                        reject(err);
-                    },
+                    reject,
                     timeout
                 });
-
-                mqttClient.publish(`pb/${p2pRoom}/mac`, JSON.stringify(encryptedEnvelope));
+                try {
+                    mqttClient.publish(`pb/${p2pRoom}/mac`, JSON.stringify(envelope));
+                } catch (error) {
+                    clearTimeout(timeout);
+                    pendingRequests.delete(id);
+                    reject(error);
+                }
             });
         }
 
@@ -3123,7 +3137,9 @@
 
             consecutivePingFails = 0;
             if (isP2P) {
-                clearPendingP2PRequests('Device resumed');
+                isP2PReady = false;
+                updateConnectionBadge('p2p_connecting');
+                clearPendingP2PRequests('Device resumed. Check the terminal before resending.');
                 if (mqttClient) {
                     mqttClient.reconnect(true);
                 }
@@ -3155,20 +3171,8 @@
         window.addEventListener('focus', handleMobileWakeup);
         window.addEventListener('online', handleMobileWakeup);
 
-        // Initialize from local cache if available for instant chip rendering
-        try {
-            const cachedTargets = localStorage.getItem('bridge_targets_cache');
-            if (cachedTargets) {
-                const parsed = JSON.parse(cachedTargets);
-                if (Array.isArray(parsed)) {
-                    availableTargets = parsed;
-                    renderBentoGrid();
-                    updateActivityHeaderOptimistic();
-                }
-            }
-        } catch (e) {}
+        try { localStorage.removeItem('bridge_targets_cache'); } catch (e) {}
 
-        // Copy command handlers for landing page
         function copyLandingText(text, copyEl) {
             navigator.clipboard.writeText(text).then(() => {
                 if (copyEl) {
@@ -3213,11 +3217,6 @@
 
         function routeInit() {
             updateViewportHeight();
-            const meta = getP2PMetadata();
-            p2pRoom = meta.room;
-            p2pKey = meta.key;
-            isP2P = meta.hasMetadata;
-
             const landingViewEl = document.getElementById('landingView');
             const clientViewEl = document.getElementById('clientView');
 
@@ -3227,7 +3226,7 @@
                 if (clientViewEl) clientViewEl.style.display = 'flex';
                 initP2PRelay(p2pRoom, p2pKey);
                 startPolling();
-            } else if (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1' || window.location.search.includes('client=1')) {
+            } else if (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1' || (window.location.protocol === 'https:' && directToken)) {
                 // Local loopback daemon or explicit client query: show client and poll daemon
                 if (landingViewEl) landingViewEl.style.display = 'none';
                 if (clientViewEl) clientViewEl.style.display = 'flex';
@@ -3241,7 +3240,7 @@
         }
 
         routeInit();
-        window.addEventListener('hashchange', routeInit);
+        window.addEventListener('hashchange', () => window.location.reload());
     </script>
 </body>
 </html>
